@@ -1,0 +1,264 @@
+namespace waf
+
+priv fn buf_of<T>(move list: Vec<T>) -> buf<T> { match move list { Vec { items } => items } }
+
+/// A CloudFormation document with the values it states filled in. `defaults` names the parameters whose
+/// default was used; a deployment can set others.
+priv struct Settled { doc: std.json.Value, defaults: Vec<str> }
+
+priv const FUNCTIONS: str = " Ref Fn::Base64 Fn::Cidr Fn::FindInMap Fn::ForEach Fn::GetAtt Fn::GetAZs Fn::If Fn::ImportValue Fn::Join Fn::Length Fn::Select Fn::Split Fn::Sub Fn::ToJsonString Fn::Transform "
+
+/// Whether `v` is a CloudFormation function, which stands for a value.
+/// AWS: https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/intrinsic-function-reference.html
+priv fn is_function(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, .. } => keys.len() == 1 && listed(FUNCTIONS, keys[0])
+        _ => false
+    }
+}
+
+/// The function in `v` that has no value yet, in words. References by ARN and nested statements are left to
+/// the code that reads them.
+priv fn waiting_on(v: std.json.Value) -> Option<str> {
+    match v {
+        .Object { keys, values } => {
+            if is_function(v) {
+                return .Some(if values[0].as_str_view() is .Some(s) { "\"$s\"" } else { keys[0].clone() })
+            }
+            for i in 0..keys.len() {
+                if keys[i] == "ARN" || keys[i] == "Arn" || keys[i] == "ScopeDownStatement" { continue }
+                if waiting_on(values[i]) is .Some(x) { return .Some(x) }
+            }
+            .None
+        }
+        .List { items } => {
+            for i in 0..items.len() { if waiting_on(items[i]) is .Some(x) { return .Some(x) } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// The list where the web ACL's code looks for a WAF resource of this type, or empty for another type.
+priv fn list_for(kind: str) -> str {
+    match kind {
+        "AWS::WAFv2::IPSet" => "IPSets"
+        "AWS::WAFv2::RegexPatternSet" => "RegexPatternSets"
+        "AWS::WAFv2::RuleGroup" => "RuleGroups"
+        _ => ""
+    }
+}
+
+priv fn type_of(v: std.json.Value) -> str {
+    let .Some(t) = v.get_view("Type") else { return "" }
+    t.as_str() ?? ""
+}
+
+/// The ARN of an IP set, regex set or rule group in the template, from `["Id", "Arn"]` or `Id.Arn`. Only a
+/// deployment knows the real one, so the id stands for it, here and in `own_resource`.
+/// AWS: https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/intrinsic-function-reference-getatt.html
+priv fn own_arn(v: std.json.Value, template: std.json.Value) -> Option<std.json.Value> {
+    let text = v.as_str() ?? ""
+    if v is .List { items } { if items.len() == 2 { text = "${items[0].as_str() ?? ""}.${items[1].as_str() ?? ""}" } }
+    if !text.ends_with(".Arn") { return .None }
+    let id = text[0..text.len() - 4].clone()
+    let .Some(all) = template.get_view("Resources") else { return .None }
+    let .Some(found) = all.get_view(id) else { return .None }
+    if list_for(type_of(found)).is_empty() { return .None }
+    .Some(.Str { value: id })
+}
+
+/// The properties of a settled resource, with the ARN that `own_arn` gives it. `None` when it has none.
+priv fn own_resource(v: std.json.Value, id: str, account: str) -> Option<std.json.Value> {
+    let .Some(properties) = v.get_view("Properties") else { return .None }
+    let .Object { keys, values } = properties else { return .None }
+    let names: Vec<str> = ["ARN"]
+    let out: Vec<std.json.Value> = [.Str { value: id.clone() }]
+    if type_of(v) == "AWS::WAFv2::RuleGroup" {
+        names.push("LabelNamespace")
+        let name = name_of(properties)
+        out.push(.Str { value: "awswaf:$account:rulegroup:${if name.is_empty() { id } else { name }}:" })
+    }
+    for i in 0..keys.len() {
+        names.push(keys[i].clone())
+        out.push(values[i].clone())
+    }
+    .Some(.Object { keys: buf_of(move names), values: buf_of(move out) })
+}
+
+/// Fills in a template or a single resource; `None` for any other document. A template's IP sets, regex sets
+/// and rule groups move into lists beside `Resources`, as in documents that are not templates.
+priv fn settle(doc: std.json.Value) -> Option<Settled> {
+    if doc.get_view("WebACL") is .Some(_) || doc.get_view("RuleGroup") is .Some(_) { return .None }
+    let defaults: Vec<str> = []
+    if doc.get_view("Properties") is .Some(_) {
+        let one = settle_resource(doc, "web-acl", doc, mut defaults)
+        return .Some(Settled { doc: one, defaults })
+    }
+    if doc.get_view("Resources") is .None { return .None }
+    let .Object { keys, values } = doc else { return .None }
+    let account = account_in(doc)
+    let names: Vec<str> = []
+    let out: Vec<std.json.Value> = []
+    let own: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() {
+        if keys[i] == "Resources" && values[i] is .Object { keys: ids, values: all } {
+            let kept: Vec<str> = []
+            let resources: Vec<std.json.Value> = []
+            for j in 0..ids.len() {
+                let kind = type_of(all[j])
+                let settled = if kind.starts_with("AWS::WAFv2::") {
+                    settle_resource(all[j], ids[j], doc, mut defaults)
+                } else { all[j].clone() }
+                let list = list_for(kind)
+                if !list.is_empty() {
+                    if own_resource(settled, ids[j], account) is .Some(x) {
+                        own.push((list, x))
+                        continue
+                    }
+                }
+                kept.push(ids[j].clone())
+                resources.push(settled)
+            }
+            names.push(keys[i].clone())
+            out.push(.Object { keys: buf_of(move kept), values: buf_of(move resources) })
+        } else if values[i] is .List { items } && listed(" IPSets RegexPatternSets RuleGroups ", keys[i]) {
+            for j in 0..items.len() { own.push((keys[i].clone(), items[j].clone())) }
+        } else {
+            names.push(keys[i].clone())
+            out.push(values[i].clone())
+        }
+    }
+    for list in ["IPSets", "RegexPatternSets", "RuleGroups"] {
+        let items: Vec<std.json.Value> = [x.1.clone() for x in own if x.0 == list]
+        if items.is_empty() { continue }
+        names.push(list.clone())
+        out.push(.List { items: buf_of(move items) })
+    }
+    .Some(Settled { doc: .Object { keys: buf_of(move names), values: buf_of(move out) }, defaults })
+}
+
+/// A resource called `id` in the template. A name that only a deployment decides is replaced by `id`, since
+/// names do not change what a rule does.
+priv fn settle_resource(v: std.json.Value, id: str, template: std.json.Value, mut used: Vec<str>) -> std.json.Value {
+    let .Object { keys, values } = v else { return v.clone() }
+    let out: Vec<std.json.Value> = []
+    for i in 0..keys.len() {
+        if keys[i] == "Properties" && values[i] is .Object { keys: names, values: all } {
+            let props: Vec<std.json.Value> = []
+            for j in 0..names.len() {
+                if names[j] == "Name" {
+                    let name = settle_value(all[j], template, mut used)
+                    props.push(if is_function(name) { .Str { value: id.clone() } } else { name })
+                } else if names[j] == "Rules" && all[j] is .List { items } {
+                    let rules: Vec<std.json.Value> = []
+                    for k in 0..items.len() { rules.push(settle_rule(items[k], k, template, mut used)) }
+                    props.push(.List { items: buf_of(move rules) })
+                } else { props.push(settle_value(all[j], template, mut used)) }
+            }
+            out.push(.Object { keys: names.clone(), values: buf_of(move props) })
+        } else { out.push(values[i].clone()) }
+    }
+    .Object { keys: keys.clone(), values: buf_of(move out) }
+}
+
+priv fn settle_rule(v: std.json.Value, at: u64, template: std.json.Value, mut used: Vec<str>) -> std.json.Value {
+    let .Object { keys, values } = v else { return v.clone() }
+    if is_function(v) { return v.clone() }
+    let out: Vec<std.json.Value> = []
+    for i in 0..keys.len() {
+        let x = settle_value(values[i], template, mut used)
+        out.push(if keys[i] == "Name" && is_function(x) { .Str { value: "${working_name(x) ?? "rule"} (${at + 1})" } } else { x })
+    }
+    .Object { keys: keys.clone(), values: buf_of(move out) }
+}
+
+/// What an unsettled name says about itself: the text of a `Fn::Sub`, or what a `Ref` refers to.
+priv fn working_name(v: std.json.Value) -> Option<str> {
+    let .Object { values, .. } = v else { return .None }
+    if values[0].as_str() is .Some(s) { return .Some(s) }
+    let .Some(first) = values[0].at_view(0) else { return .None }
+    first.as_str()
+}
+
+/// `v` with every function replaced whose value the template states.
+priv fn settle_value(v: std.json.Value, template: std.json.Value, mut used: Vec<str>) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(settle_value(items[i], template, mut used)) }
+            .List { items: buf_of(move out) }
+        }
+        .Object { keys, values } => {
+            if is_function(v) {
+                let known: Option<std.json.Value> = match keys[0] {
+                    "Ref" => default_of(values[0].as_str() ?? "", template, mut used)
+                    "Fn::Sub" => substituted(values[0], template, mut used)
+                    "Fn::GetAtt" => own_arn(values[0], template)
+                    _ => .None
+                }
+                return known ?? v.clone()
+            }
+            let out: Vec<std.json.Value> = []
+            for i in 0..values.len() { out.push(settle_value(values[i], template, mut used)) }
+            .Object { keys: keys.clone(), values: buf_of(move out) }
+        }
+        _ => v.clone()
+    }
+}
+
+/// The default of a parameter. A Systems Manager parameter has only the key of its value there.
+/// AWS: https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/parameters-section-structure.html
+/// AWS: https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/intrinsic-function-reference-ref.html
+priv fn default_of(name: str, template: std.json.Value, mut used: Vec<str>) -> Option<std.json.Value> {
+    let .Some(all) = template.get_view("Parameters") else { return .None }
+    let .Some(p) = all.get_view(name) else { return .None }
+    let kind = if p.get_view("Type") is .Some(t) { t.as_str() ?? "" } else { "" }
+    if kind.starts_with("AWS::SSM::") { return .None }
+    let .Some(value) = p.get_view("Default") else { return .None }
+    put(mut used, name)
+    let listed_type = kind == "CommaDelimitedList" || kind.starts_with("List<")
+    let .Some(text) = value.as_str() else { return .Some(value.to_owned()) }
+    if !listed_type { return .Some(value.to_owned()) }
+    let items: Vec<std.json.Value> = []
+    for part in text.split(",") {
+        let number: Option<u64> = .None
+        if kind == "List<Number>" { number = try std.num.parse_u64(part.trim()) }
+        items.push(if number is .Some(n) { std.json.Value.from_u64(n) } else { .Str { value: part.trim().clone() } })
+    }
+    .Some(.List { items: buf_of(move items) })
+}
+
+/// The text of a `Fn::Sub`, when every variable in it has a value. `${!x}` stands for `${x}` itself.
+/// AWS: https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/intrinsic-function-reference-sub.html
+priv fn substituted(v: std.json.Value, template: std.json.Value, mut used: Vec<str>) -> Option<std.json.Value> {
+    let text = v.as_str() ?? ""
+    if v.is_array() { if v.at_view(0) is .Some(t) { text = t.as_str() ?? "" } }
+    let d = std.bytes.of_str(text)
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i + 1 < d.len() {
+        if d[i] != '$' || d[i + 1] != '{' {
+            i += 1
+            continue
+        }
+        let end = i + 2
+        while end < d.len() && d[end] != '}' { end += 1 }
+        if end == d.len() { break }
+        out = "$out${text[from..i]}"
+        if d[i + 2] == '!' { out = "$out${text[i..i + 2]}${text[i + 3..end + 1]}" } else {
+            let name = text[i + 2..end].trim().clone()
+            let value: Option<std.json.Value> = .None
+            if v.at_view(1) is .Some(own) { if own.get_view(name) is .Some(x) { value = .Some(settle_value(x, template, mut used)) } }
+            if value is .None { value = default_of(name, template, mut used) }
+            if value is .None { value = own_arn(.Str { value: name.clone() }, template) }
+            let .Some(x) = value else { return .None }
+            if !(x.is_str() || x.is_number()) { return .None }
+            out = "$out${x.as_str() ?? x.encode()}"
+        }
+        i = end + 1
+        from = i
+    }
+    .Some(.Str { value: "$out${text[from..text.len()]}" })
+}

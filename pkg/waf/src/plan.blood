@@ -1,0 +1,135 @@
+namespace waf
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Action { Allow, Block, Count, Captcha, Challenge, Monetize }
+
+/// Everything a frontend needs to draw a web ACL. Ids index `rules` and `nodes`, and a `Report` uses
+/// the same ids.
+@derive(std.Json)
+pub struct Outline {
+    pub name: str
+    pub default_action: Action
+    /// How `SearchString` values were read: `plain` or `base64`.
+    pub search_strings: str
+    /// Top-level rule ids in evaluation order.
+    pub chain: Vec<u64>
+    pub rules: Vec<Rule>
+    pub nodes: Vec<Node>
+    pub warnings: Vec<str>
+    pub findings: Vec<Finding>
+}
+
+@derive(std.Json)
+pub struct Rule {
+    pub id: u64
+    pub name: str
+    /// `Rule`, or `GroupRule/Rule` inside a rule group. Assumptions and diffs use this key.
+    pub path: str
+    pub priority: u64
+    /// `None` for a rule group reference, whose rules carry the actions.
+    pub action: Option<Action>
+    /// The action before a rule group override replaced it.
+    pub overridden: Option<Action>
+    /// A group whose terminating result only counts.
+    pub count_only: bool
+    pub labels: Vec<str>
+    /// The statement node, or `None` for a group without a scope-down statement.
+    pub root: Option<u64>
+    pub group: Option<Group>
+}
+
+@derive(std.Json)
+pub struct Group {
+    pub title: str
+    pub managed: bool
+    /// `false` when the group's rules were not supplied, so its result is unknown.
+    pub resolved: bool
+    /// How an unresolved group can end the evaluation.
+    pub endings: Vec<Action>
+    pub members: Vec<u64>
+}
+
+@derive(std.Json)
+pub struct Node {
+    pub id: u64
+    pub title: str
+    pub detail: str
+    pub kids: Vec<u64>
+}
+
+/// A compiled web ACL: its outline, and one executable operation per node.
+pub struct Plan {
+    pub outline: Outline
+    priv ops: Vec<Op>
+    /// Each node's statement as compact JSON, to recognise repeated statements.
+    priv sources: Vec<str>
+    /// Label prefix per rule, such as `awswaf:111122223333:webacl:main:`.
+    /// AWS: https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-label-requirements.html#waf-rule-label-syntax
+    priv scopes: Vec<str>
+}
+
+pub fn Plan.into_outline(move p: Plan) -> Outline {
+    let Plan { outline, .. } = move p
+    outline
+}
+
+priv enum Op {
+    All
+    Any
+    Invert
+    Bytes { look: Look, how: Position, needle: Vec<u8> }
+    Regex { look: Look, matchers: Vec<regex.Matcher> }
+    Size { look: Look, cmp: Compare, size: u64 }
+    Address { ranges: Vec<Cidr>, via: Option<Forwarded> }
+    Geo { countries: Vec<str>, via: Option<Forwarded> }
+    Asn { numbers: Vec<u64>, via: Option<Forwarded> }
+    Label { key: str, by_namespace: bool, scope: str }
+    /// `limit` is `None` when a template leaves the settings to the deployment.
+    Rate { limit: Option<u64>, window: u64, via: Option<Forwarded> }
+    /// `opens` is a prefix under which it may add labels, or empty.
+    Opaque { why: str, opens: str }
+}
+
+@derive(Copy, Eq)
+priv enum Position { Exactly, StartsWith, EndsWith, Contains, ContainsWord }
+
+@derive(Copy, Eq)
+priv enum Compare { Eq, Ne, Le, Lt, Ge, Gt }
+
+/// `Continue` inspects what fits; the others decide the statement outright.
+/// AWS: https://docs.aws.amazon.com/waf/latest/developerguide/waf-oversize-request-components.html
+@derive(Copy, Eq)
+priv enum Fallback { Continue, Match, NoMatch }
+
+@derive(Copy, Eq)
+priv enum Part { Both, Key, Value }
+
+@derive(Copy, Eq)
+priv enum Spot { First, Last, Any }
+
+priv enum Pick { Every, Only(Vec<str>), Except(Vec<str>) }
+
+/// `JsonBody.invalid` is `None` when a body that is not JSON is inspected up to the error.
+/// AWS: https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-fields-list.html
+priv enum Field {
+    Method
+    UriPath
+    QueryString
+    Fragment { missing: Fallback }
+    OneHeader(str)
+    OneQueryArg(str)
+    AllQueryArgs
+    Body { oversize: Fallback, limit: u64 }
+    JsonBody { oversize: Fallback, limit: u64, paths: Option<Vec<str>>, part: Part, invalid: Option<Fallback> }
+    Headers { pick: Pick, part: Part, oversize: Fallback }
+    Cookies { pick: Pick, part: Part, oversize: Fallback }
+    HeaderOrder { oversize: Fallback }
+    Ja3
+    Ja4
+}
+
+/// A request component and the transformations run on it, already in priority order.
+/// `key` is the same text for looks that see the same bytes.
+priv struct Look { field: Field, transforms: Vec<Transform>, key: str }
+
+priv struct Forwarded { header: str, fallback: Truth, spot: Spot }

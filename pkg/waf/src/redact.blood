@@ -1,0 +1,237 @@
+namespace waf
+
+/// Replaces names, addresses and match values with placeholders. Equal values of one kind share a
+/// placeholder and different ones never do, so references and comparisons survive.
+///
+/// It keeps only vocabulary it knows, such as setting names and operators. Anything else is replaced.
+pub struct Mask { priv seen: Map<str, str>, priv counts: Map<str, u64> }
+
+pub fn Mask.new() -> Mask { Mask { seen: Map.new(), counts: Map.new() } }
+
+priv fn Mask.alias(mut m: Mask, kind: str, text: str) -> str {
+    let key = "$kind $text"
+    if m.seen.get_cloned(key) is .Some(found) { return found }
+    let n = (m.counts.get_cloned(kind) ?? 0) + 1
+    m.counts.insert(kind.clone(), n)
+    let name = if kind == "address" {
+        // Placeholder addresses must still parse. This range is reserved for benchmarks.
+        "198.18.${(n / 256) % 256}.${n % 256}/32"
+    } else { "$kind-$n" }
+    m.seen.insert(key, name.clone())
+    name
+}
+
+/// Setting names that may appear in a document. An unknown one could be a name someone chose.
+priv const KNOWN_KEYS: str = " ARN AWSManagedRulesACFPRuleSet AWSManagedRulesATPRuleSet AWSManagedRulesAntiDDoSRuleSet AWSManagedRulesBotControlRuleSet Action ActionToUse Addresses AggregateKeyType All AllQueryArguments Allow And AndStatement Arn Asn AsnList AsnMatchStatement AssociationConfig Block Body ByteMatchStatement Capacity Captcha CaptchaConfig Challenge ChallengeConfig CloudWatchMetricsEnabled ComparisonOperator Cookie Cookies Count CountryCodes CustomKeys CustomRequestHandling CustomResponse CustomResponseBodies CustomResponseBodyKey DefaultAction DefaultSizeInspectionLimit Description EvaluationWindowSec ExcludedCookies ExcludedHeaders ExcludedRules FallbackBehavior FieldToMatch ForwardedIP ForwardedIPConfig GeoMatchStatement HTTPMethod Header HeaderName HeaderOrder Headers IP IPAddressVersion IPSet IPSetForwardedIPConfig IPSetReferenceStatement IPSets Id ImmunityTime ImmunityTimeProperty IncludedCookies IncludedHeaders IncludedPaths InsertHeaders InvalidFallbackBehavior JA3Fingerprint JA4Fingerprint JsonBody Key LabelMatchStatement LabelNamespace Limit LockToken ManagedByFirewallManager ManagedRuleGroupConfigs ManagedRuleGroupStatement MatchPattern MatchScope Method MetricName MonetizationConfig Monetize Name None NotStatement OrStatement OverrideAction OversizeHandling Position PositionalConstraint PostProcessFirewallManagerRuleGroups PreProcessFirewallManagerRuleGroups PriceMultiplier Priority Properties QueryArgument QueryString RateBasedStatement RegexMatchStatement RegexPatternSet RegexPatternSetReferenceStatement RegexPatternSets RegexString RegularExpressionList RegularExpressions RequestBody Resources ResponseCode ResponseHeaders RuleActionOverrides RuleGroup RuleGroupReferenceStatement RuleGroups RuleLabels Rules SampledRequestsEnabled Scope ScopeDownStatement SearchString SearchStringBase64 SensitivityLevel SingleHeader SingleQueryArgument Size SizeConstraintStatement SqliMatchStatement Statement Statements TextTransformations TokenDomains Type UriFragment UriPath Value VendorName Version VisibilityConfig WebACL XssMatchStatement CLOUDFRONT API_GATEWAY COGNITO_USER_POOL APP_RUNNER_SERVICE VERIFIED_ACCESS_INSTANCE "
+
+/// Settings whose values are AWS vocabulary written in capitals.
+priv const WORD_KEYS: str = " AggregateKeyType ComparisonOperator DefaultSizeInspectionLimit FallbackBehavior IPAddressVersion InvalidFallbackBehavior MatchScope OversizeHandling Position PositionalConstraint Scope SensitivityLevel Type CountryCodes "
+
+/// Settings whose numbers are kept, as results depend on them. Any other number could be an ID.
+priv const NUMBER_KEYS: str = " Capacity EvaluationWindowSec ImmunityTime Limit Priority ResponseCode Size "
+
+priv const HEADERS: str = " host user-agent accept accept-encoding accept-language authorization cache-control connection content-length content-type cookie origin referer x-forwarded-for x-real-ip cloudfront-viewer-address "
+
+priv fn listed(words: str, word: str) -> bool { !word.contains(" ") && words.contains(" $word ") }
+
+priv fn is_word(s: str) -> bool {
+    if s == "AWS::WAFv2::WebACL" { return true }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_upper(b) || std.text.is_ascii_digit(b) || b == '_') { return false }
+    }
+    s.len() <= 32
+}
+
+priv fn is_public_group(name: str) -> bool { name.starts_with("AWSManagedRules") && listed(PUBLIC_GROUPS, name) }
+
+priv const PUBLIC_GROUPS: str = " AWSManagedRulesCommonRuleSet AWSManagedRulesAdminProtectionRuleSet AWSManagedRulesKnownBadInputsRuleSet AWSManagedRulesSQLiRuleSet AWSManagedRulesLinuxRuleSet AWSManagedRulesUnixRuleSet AWSManagedRulesWindowsRuleSet AWSManagedRulesPHPRuleSet AWSManagedRulesWordPressRuleSet AWSManagedRulesAmazonIpReputationList AWSManagedRulesAnonymousIpList AWSManagedRulesACFPRuleSet AWSManagedRulesATPRuleSet AWSManagedRulesBotControlRuleSet AWSManagedRulesAntiDDoSRuleSet "
+
+/// The document with every value it does not recognise replaced, as JSON text.
+pub fn Mask.document(mut m: Mask, doc: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    let top = if doc.is_array() || doc.get_view("Statement") is .Some(_) { "Rules" } else { "WebACL" }
+    // What the template states is filled in first, so the masked document compiles to the same rules.
+    if settle(doc) is .Some(s) { m.write(s.doc, "", top, mut out) } else { m.write(doc, "", top, mut out) }
+    out.to_str() ?? "null"
+}
+
+/// `key` is the setting the value belongs to and `parent` the one around it; arrays pass both through.
+priv fn Mask.write(mut m: Mask, v: std.json.Value, key: str, parent: str, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool { .. } => out.push_str(v.encode())
+        .Number { value } => {
+            if key == "AsnList" { out.push_u64(64496 + m.number(value.text)) }
+            else if listed(NUMBER_KEYS, key) { out.push_str(value.text) }
+            else { std.json.push_str(mut out, m.alias("number", value.text)) }
+        }
+        .Str { value } => std.json.push_str(mut out, m.text(value, key, parent))
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                m.write(items[i], key, parent, mut out)
+            }
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            if is_function(v) {
+                out.push_str("{\"Ref\":")
+                std.json.push_str(mut out, m.alias("value", v.encode()))
+                out.push_byte('}')
+                return
+            }
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte(',') }
+                let name = if listed(KNOWN_KEYS, keys[i]) { keys[i].clone() } else { m.alias("key", keys[i]) }
+                std.json.push_str(mut out, name)
+                out.push_byte(':')
+                m.write(values[i], keys[i], if key.is_empty() { parent } else { key }, mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+/// A small number standing for `text`, the same each time.
+priv fn Mask.number(mut m: Mask, text: str) -> u64 {
+    let name = m.alias("asn", text)
+    let n: Option<u64> = try std.num.parse_u64(name[4..name.len()])
+    n ?? 0
+}
+
+priv fn Mask.text(mut m: Mask, s: str, key: str, parent: str) -> str {
+    if listed(WORD_KEYS, key) && is_word(s) { return s.clone() }
+    if listed(NUMBER_KEYS, key) {
+        let n: Option<u64> = try std.num.parse_u64(s)
+        if n is .Some(_) { return s.clone() }
+    }
+    if s.starts_with("arn:") { return m.arn(s) }
+    match key {
+        "ARN" | "Arn" => m.alias(match parent {
+            "IPSetReferenceStatement" | "IPSets" | "IPSet" => "ip-set"
+            "RegexPatternSetReferenceStatement" | "RegexPatternSets" | "RegexPatternSet" => "pattern-set"
+            "RuleGroupReferenceStatement" | "RuleGroups" | "RuleGroup" => "group"
+            _ => "web-acl"
+        }, s)
+        "Addresses" => m.alias("address", s)
+        "SearchString" => m.alias("text", s)
+        "SearchStringBase64" => std.enc.base64_str(std.bytes.of_str(m.alias("text", s)), .Standard)
+        "RegexString" | "RegularExpressionList" | "RegularExpressions" => m.alias("pattern", s)
+        "Key" | "LabelNamespace" => m.label(s)
+        "HeaderName" | "IncludedHeaders" | "ExcludedHeaders" => m.header(s)
+        "IncludedCookies" | "ExcludedCookies" => m.alias("cookie", s)
+        "IncludedPaths" => m.alias("path", s)
+        "VendorName" => if s == "AWS" { s.clone() } else { m.alias("vendor", s) }
+        "Name" => match parent {
+            "Rules" | "RuleActionOverrides" | "ExcludedRules" => m.alias("rule", s)
+            "RuleLabels" => m.label(s)
+            "SingleHeader" | "Header" => m.header(s)
+            "SingleQueryArgument" | "QueryArgument" => m.alias("argument", s)
+            "Cookie" => m.alias("cookie", s)
+            "IPSets" | "IPSet" => m.alias("ip-set", s)
+            "RegexPatternSets" | "RegexPatternSet" => m.alias("pattern-set", s)
+            "ManagedRuleGroupStatement" | "RuleGroups" | "RuleGroup" => {
+                if is_public_group(s) { s.clone() } else { m.alias("group", s) }
+            }
+            "WebACL" | "Properties" => m.alias("web-acl", s)
+            _ => m.alias("value", s)
+        }
+        _ => m.alias("value", s)
+    }
+}
+
+priv fn Mask.header(mut m: Mask, s: str) -> str {
+    let lower = std.text.ascii_lower_str(s)
+    if listed(HEADERS, lower) { s.clone() } else { m.alias("header", lower) }
+}
+
+/// Keeps an ARN's partition, service and Region, as they identify nobody.
+priv fn Mask.arn(mut m: Mask, s: str) -> str {
+    let p = s.split(":")
+    if p.len() != 6 || p[2] != "wafv2" || !(p[1] == "aws" || p[1] == "aws-cn" || p[1] == "aws-us-gov") { return m.alias("value", s) }
+    let r = p[5].split("/")
+    if r.len() != 4 || !(r[0] == "regional" || r[0] == "global") { return m.alias("value", s) }
+    let kind = match r[1] {
+        "ipset" => "ip-set"
+        "regexpatternset" => "pattern-set"
+        "rulegroup" => "group"
+        "webacl" => "web-acl"
+        _ => { return m.alias("value", s) }
+    }
+    let area = if is_region(p[3]) { p[3].clone() } else { m.alias("region", p[3]) }
+    "arn:${p[1]}:wafv2:$area:${m.alias("account", p[4])}:${r[0]}/${r[1]}/${m.alias(kind, r[2])}/${m.alias("id", r[3])}"
+}
+
+/// `us-east-1` and the like: short lowercase words and one digit.
+priv fn is_region(s: str) -> bool {
+    let p = s.split("-")
+    if p.len() < 3 || p.len() > 4 || s.len() > 16 { return false }
+    p[p.len() - 1].len() == 1 && std.text.is_ascii_digit(p[p.len() - 1].byte(0)) && listed(" us eu ap sa ca af me il mx cn ", p[0])
+}
+
+/// Masks a label, a label key or a namespace. Labels AWS adds itself are public.
+pub fn Mask.label(mut m: Mask, s: str) -> str {
+    let p = s.split(":")
+    if p[0] == "awswaf" && p.len() > 1 {
+        if p[1] == "clientip" || p[1] == "forwardedip" {
+            // The country and region belong to the sample request, not to anyone's configuration.
+            if p.len() == 5 && p[2] == "geo" && (p[3] == "country" || p[3] == "region") && is_place(p[4]) { return s.clone() }
+        }
+        if p.len() > 3 && (p[2] == "webacl" || p[2] == "rulegroup") {
+            let kind = if p[2] == "webacl" { "web-acl" } else { "group" }
+            return "awswaf:${m.alias("account", p[1])}:${p[2]}:${m.alias(kind, p[3])}${m.segments(p, 4)}"
+        }
+        let known = p[1] == "managed" && p.len() > 2 && (p[2] == "aws" || p[2] == "token" || p[2] == "captcha")
+        let from: u64 = if known { 3 } else { 1 }
+        let head = if known { "awswaf:managed:${p[2]}" } else { "awswaf" }
+        return "$head${m.segments(p, from)}"
+    }
+    let rest = m.segments(p, 0)
+    rest[1..rest.len()].clone()
+}
+
+priv fn is_place(s: str) -> bool {
+    if s.len() < 2 || s.len() > 6 { return false }
+    if !std.text.is_ascii_upper(s.byte(0)) || !std.text.is_ascii_upper(s.byte(1)) { return false }
+    s.len() == 2 || s.byte(2) == '-'
+}
+
+/// `:a:b` for the segments from `from`, each masked; an empty one, as after a final colon, stays empty.
+priv fn Mask.segments(mut m: Mask, p: Vec<str>, from: u64) -> str {
+    let out = ""
+    for i in from..p.len() {
+        out.push(":")
+        if !p[i].is_empty() { out.push(m.alias("label", p[i])) }
+    }
+    out
+}
+
+/// The outline to show for `real`. `masked` is the plan compiled from the masked documents, whose rules and
+/// nodes have the same ids. Findings come from the real rules, reworded.
+pub fn masked_outline(real: Plan, move masked: Plan) -> Outline {
+    let out = Plan.into_outline(move masked)
+    out.search_strings = real.outline.search_strings.clone()
+    let found: Vec<Finding> = []
+    for f in real.outline.findings {
+        found.push(Finding { kind: f.kind, rule: f.rule, others: f.others.clone(), detail: finding_detail(out, f.kind, f.rule, f.others) })
+    }
+    out.findings = found
+    out
+}
+
+/// `r` worded with the masked outline. Notes on conditions quote the request, so they are dropped.
+pub fn Mask.report(mut m: Mask, r: Report, shown: Outline, request: str) -> Report {
+    Report {
+        request: request.clone()
+        verdict: r.verdict
+        outcomes: r.outcomes.clone()
+        summary: summarize(shown, r.verdict, r.outcomes)
+        labels: [m.label(l) for l in r.labels]
+        possible_labels: [m.label(l) for l in r.possible_labels]
+        rules: r.rules.clone()
+        nodes: [NodeTrace { result: n.result, note: "" } for n in r.nodes]
+    }
+}

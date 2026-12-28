@@ -1,0 +1,302 @@
+namespace waf
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ChangeKind { Added, Removed, Changed }
+
+/// One value that differs. `before` or `after` is `None` when that side has no such field.
+@derive(Eq, Show, std.Json)
+pub struct FieldChange { pub path: str, pub before: Option<str>, pub after: Option<str> }
+
+/// A rule that differs, keyed like `Rule.path`. `rule` is empty for settings of the web ACL itself, and
+/// `IP set x` or `Regex set x` for a set, which no rule name can be: they hold no spaces.
+@derive(Eq, Show, std.Json)
+pub struct Change { pub kind: ChangeKind, pub rule: str, pub fields: Vec<FieldChange> }
+
+/// Compares two web ACL documents rule by rule. Rules pair up by name, so moving one shows only as a
+/// `Priority` change, and object key order never matters.
+pub fn diff(old: std.json.Value, new: std.json.Value) -> Vec<Change> fails { Invalid } {
+    if settle(old) is .Some(s) { return diff_documents(s.doc, if settle(new) is .Some(t) { t.doc } else { new.clone() })? }
+    if settle(new) is .Some(t) { return diff_documents(old, t.doc)? }
+    diff_documents(old, new)?
+}
+
+priv fn diff_documents(old: std.json.Value, new: std.json.Value) -> Vec<Change> fails { Invalid } {
+    let a = locate(old)?
+    let b = locate(new)?
+    let out: Vec<Change> = []
+    let settings: Vec<FieldChange> = []
+    compare_settings(a, b, mut settings)
+    if !settings.is_empty() { out.push(Change { kind: .Changed, rule: "", fields: settings }) }
+    compare_rules(rule_list(a), rule_list(b), "", mut out)
+    compare_sets(listed_in(old, "IPSets"), listed_in(new, "IPSets"), "IP set", mut out)
+    compare_sets(listed_in(old, "RegexPatternSets"), listed_in(new, "RegexPatternSets"), "Regex set", mut out)
+    let old_groups = listed_in(old, "RuleGroups")
+    let new_groups = listed_in(new, "RuleGroups")
+    for g in new_groups {
+        let name = shown_name(g, arn_text(g))
+        for user in users_of(name, b, new) {
+            let before: Vec<view std.json.Value> = []
+            for h in old_groups { if shown_name(h, arn_text(h)) == name { before = rule_list(h) } }
+            compare_rules(before, rule_list(g), "$user/", mut out)
+        }
+    }
+    for h in old_groups {
+        let name = shown_name(h, arn_text(h))
+        if new_groups.any({ g => shown_name(g, arn_text(g)) == name }) { continue }
+        for user in users_of(name, a, old) { compare_rules(rule_list(h), [], "$user/", mut out) }
+    }
+    out
+}
+
+/// The web ACL's rules that use the group called `name`, or the group itself when none does.
+priv fn users_of(name: str, acl: std.json.Value, doc: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rule_list(acl) {
+        let .Some(s) = r.get_view("Statement") else { continue }
+        let key = if s.get_view("ManagedRuleGroupStatement") is .Some(m) { name_of(m) }
+            else if s.get_view("RuleGroupReferenceStatement") is .Some(g) { arn_text(g) }
+            else { "" }
+        if resource(doc, "RuleGroups", "RuleGroup", key) is .Some(g) { if shown_name(g, arn_text(g)) == name { out.push(name_of(r)) } }
+    }
+    if out.is_empty() { out.push(name.clone()) }
+    out
+}
+
+priv fn name_of(v: std.json.Value) -> str {
+    let .Some(n) = v.get_view("Name") else { return "" }
+    n.as_str() ?? ""
+}
+
+priv fn rule_list(acl: std.json.Value) -> Vec<view std.json.Value> {
+    let out: Vec<view std.json.Value> = []
+    if acl.get_view("Statement") is .Some(_) {
+        let whole: view std.json.Value = acl
+        out.push(move whole)
+    }
+    if acl.is_array() {
+        for i in 0..acl.len() { if acl.at_view(i) is .Some(r) { out.push(move r) } }
+    } else if acl.get_view("Rules") is .Some(rules) {
+        for i in 0..rules.len() { if rules.at_view(i) is .Some(r) { out.push(move r) } }
+    }
+    out
+}
+
+/// The resources supplied next to the web ACL under `plural`, such as `RuleGroups`.
+priv fn listed_in(doc: std.json.Value, plural: str) -> Vec<view std.json.Value> {
+    let out: Vec<view std.json.Value> = []
+    if doc.get_view(plural) is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(move x) } }
+    }
+    out
+}
+
+/// Pairs IP sets, or regex sets, by name.
+priv fn compare_sets(old: Vec<view std.json.Value>, new: Vec<view std.json.Value>, what: str, mut out: Vec<Change>) {
+    for s in new {
+        let name = shown_name(s, arn_text(s))
+        let before: Option<view std.json.Value> = .None
+        for o in old { if shown_name(o, arn_text(o)) == name { before = .Some(o) } }
+        let fields: Vec<FieldChange> = []
+        let kind: ChangeKind = .Changed
+        if before is .Some(o) { compare_set(o, s, mut fields) } else {
+            kind = .Added
+            compare_values(.None, .Some(s), "", mut fields)
+        }
+        if !fields.is_empty() { out.push(Change { kind, rule: "$what $name", fields }) }
+    }
+    for o in old {
+        let name = shown_name(o, arn_text(o))
+        if new.any({ s => shown_name(s, arn_text(s)) == name }) { continue }
+        let fields: Vec<FieldChange> = []
+        compare_values(.Some(o), .None, "", mut fields)
+        out.push(Change { kind: .Removed, rule: "$what $name", fields })
+    }
+}
+
+/// Compares what a set holds and how it is described, not how AWS identifies it.
+priv fn compare_set(a: std.json.Value, b: std.json.Value, mut out: Vec<FieldChange>) {
+    let ids = " ARN Id LockToken "
+    if a is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if listed(ids, keys[i]) { continue }
+            let other = b.get_view(keys[i])
+            if other is .Some(y) && values[i].is_array() && y.is_array() && keys[i] != "Tags" {
+                compare_members(values[i], y, keys[i], mut out)
+            } else { compare_values(.Some(values[i]), other, keys[i], mut out) }
+        }
+    }
+    if b is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !listed(ids, keys[i]) && a.get_view(keys[i]) is .None { compare_values(.None, .Some(values[i]), keys[i], mut out) }
+        }
+    }
+}
+
+/// Lists what only one side has. The order of addresses and patterns means nothing.
+priv fn compare_members(a: std.json.Value, b: std.json.Value, at: str, mut out: Vec<FieldChange>) {
+    if a == b { return }
+    let old = members_of(a)
+    let new = members_of(b)
+    for x in old.items_view() { if !new.contains(x) { out.push(FieldChange { path: at.clone(), before: .Some(x.clone()), after: .None }) } }
+    for x in new.items_view() { if !old.contains(x) { out.push(FieldChange { path: at.clone(), before: .None, after: .Some(x.clone()) }) } }
+}
+
+/// Each item as JSON text. A set may hold 10,000 addresses.
+/// AWS: https://docs.aws.amazon.com/waf/latest/developerguide/limits.html
+priv fn members_of(list: std.json.Value) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) { let _ = out.insert(x.encode()) } }
+    out
+}
+
+priv fn is_setting(key: str) -> bool {
+    key != "Rules" && key != "LockToken" && key != "Statement"
+}
+
+priv fn compare_settings(a: std.json.Value, b: std.json.Value, mut out: Vec<FieldChange>) {
+    if a.get_view("Statement") is .Some(_) || b.get_view("Statement") is .Some(_) { return }
+    if a is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if is_setting(keys[i]) { compare_values(.Some(values[i]), b.get_view(keys[i]), keys[i], mut out) }
+        }
+    }
+    if b is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if is_setting(keys[i]) && a.get_view(keys[i]) is .None { compare_values(.None, .Some(values[i]), keys[i], mut out) }
+        }
+    }
+}
+
+priv fn compare_rules(old: Vec<view std.json.Value>, new: Vec<view std.json.Value>, prefix: str, mut out: Vec<Change>) {
+    for r in new {
+        let name = name_of(r)
+        let before: Option<view std.json.Value> = .None
+        for o in old { if name_of(o) == name { before = .Some(o) } }
+        let fields: Vec<FieldChange> = []
+        compare_values(before, .Some(r), "", mut fields)
+        if fields.is_empty() { continue }
+        let kind: ChangeKind = if before is .None { .Added } else { .Changed }
+        out.push(Change { kind, rule: "$prefix$name", fields })
+    }
+    for o in old {
+        let name = name_of(o)
+        if new.any({ r => name_of(r) == name }) { continue }
+        let fields: Vec<FieldChange> = []
+        compare_values(.Some(o), .None, "", mut fields)
+        out.push(Change { kind: .Removed, rule: "$prefix$name", fields })
+    }
+}
+
+/// `Count` from `{"Count": {}}`, the way WAF spells actions.
+priv fn choice(v: std.json.Value) -> Option<str> {
+    if v is .Object { keys, values } {
+        if keys.len() == 1 && values[0].is_object() && values[0].len() == 0 { return .Some(keys[0].clone()) }
+    }
+    .None
+}
+
+priv fn is_branch(v: std.json.Value) -> bool { (v.is_object() || v.is_array()) && v.len() > 0 }
+
+priv fn child_path(at: str, key: str) -> str { if at.is_empty() { key.clone() } else { "$at.$key" } }
+
+/// Whether `v` is a list whose items all have a `Name` of their own, such as `RuleActionOverrides`.
+/// WAF gives the order of these lists no meaning.
+priv fn all_named(v: std.json.Value) -> bool {
+    if !v.is_array() { return false }
+    let seen: Vec<str> = []
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { return false }
+        let name = name_of(item)
+        if name.is_empty() || seen.any({ s => s == name }) { return false }
+        seen.push(name)
+    }
+    true
+}
+
+/// Pairs items by name, so adding one does not make every later item look changed.
+priv fn compare_named(a: std.json.Value, b: std.json.Value, at: str, mut out: Vec<FieldChange>) {
+    for i in 0..b.len() {
+        let .Some(item) = b.at_view(i) else { continue }
+        let name = name_of(item)
+        let found = false
+        for j in 0..a.len() {
+            let .Some(old) = a.at_view(j) else { continue }
+            if name_of(old) != name { continue }
+            found = true
+            compare_values(.Some(old), .Some(item), "$at[$name]", mut out)
+        }
+        if !found { out.push(FieldChange { path: "$at[$name]", before: .None, after: .Some(item.encode()) }) }
+    }
+    for j in 0..a.len() {
+        let .Some(old) = a.at_view(j) else { continue }
+        let name = name_of(old)
+        let kept = false
+        for i in 0..b.len() { if b.at_view(i) is .Some(item) { if name_of(item) == name { kept = true } } }
+        if !kept { out.push(FieldChange { path: "$at[$name]", before: .Some(old.encode()), after: .None }) }
+    }
+}
+
+/// Walks both sides together and records each leaf that differs.
+priv fn compare_values(a: Option<view std.json.Value>, b: Option<view std.json.Value>, at: str, mut out: Vec<FieldChange>) {
+    if a is .Some(x) {
+        if b is .Some(y) {
+            if x == y { return }
+            if x.is_array() != y.is_array() || x.is_object() != y.is_object() {
+                out.push(FieldChange { path: at.clone(), before: .Some(x.encode()), after: .Some(y.encode()) })
+                return
+            }
+            if choice(x) is .Some(before) {
+                if choice(y) is .Some(after) {
+                    out.push(FieldChange { path: at.clone(), before: .Some(before), after: .Some(after) })
+                    return
+                }
+            }
+        }
+    }
+    let deep = false
+    if a is .Some(x) { if is_branch(x) { deep = true } }
+    if b is .Some(y) { if is_branch(y) { deep = true } }
+    if !deep {
+        let before: Option<str> = .None
+        let after: Option<str> = .None
+        if a is .Some(x) { before = .Some(x.encode()) }
+        if b is .Some(y) { after = .Some(y.encode()) }
+        if before != after { out.push(FieldChange { path: at.clone(), before, after }) }
+        return
+    }
+    if a is .Some(x) {
+        if x is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let other: Option<view std.json.Value> = .None
+                if b is .Some(y) { other = y.get_view(keys[i]) }
+                compare_values(.Some(values[i]), other, child_path(at, keys[i]), mut out)
+            }
+        }
+    }
+    if b is .Some(y) {
+        if y is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if a is .Some(x) { if x.get_view(keys[i]) is .Some(_) { continue } }
+                compare_values(.None, .Some(values[i]), child_path(at, keys[i]), mut out)
+            }
+        }
+    }
+    if a is .Some(x) {
+        if b is .Some(y) {
+            if all_named(x) && all_named(y) {
+                compare_named(x, y, at, mut out)
+                return
+            }
+        }
+    }
+    let n: u64 = 0
+    if a is .Some(x) { if x.is_array() { n = x.len() } }
+    if b is .Some(y) { if y.is_array() { n = std.num.max(n, y.len()) } }
+    for i in 0..n {
+        let left: Option<view std.json.Value> = .None
+        let right: Option<view std.json.Value> = .None
+        if a is .Some(x) { left = x.at_view(i) }
+        if b is .Some(y) { right = y.at_view(i) }
+        compare_values(left, right, "$at[$i]", mut out)
+    }
+}

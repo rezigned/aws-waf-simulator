@@ -1,0 +1,339 @@
+namespace waf
+
+/// WAF text transformations the simulator can run. Names it does not know make a statement `Unknown`.
+/// AWS: https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-transformation.html
+@derive(Copy, Eq, Show)
+pub enum Transform {
+    None, Lowercase, UrlDecode, UrlDecodeUni, HtmlEntityDecode, CompressWhiteSpace, CmdLine
+    Base64Decode, Base64DecodeExt, HexDecode, SqlHexDecode, Md5, RemoveNulls, ReplaceNulls
+    ReplaceComments, NormalizePath, NormalizePathWin, EscapeSeqDecode, JsDecode, CssDecode
+}
+
+pub fn Transform.named(name: str) -> Option<Transform> {
+    match name {
+        "NONE" => .Some(.None)
+        "LOWERCASE" => .Some(.Lowercase)
+        "URL_DECODE" => .Some(.UrlDecode)
+        "URL_DECODE_UNI" => .Some(.UrlDecodeUni)
+        "HTML_ENTITY_DECODE" => .Some(.HtmlEntityDecode)
+        "COMPRESS_WHITE_SPACE" => .Some(.CompressWhiteSpace)
+        "CMD_LINE" => .Some(.CmdLine)
+        "BASE64_DECODE" => .Some(.Base64Decode)
+        "BASE64_DECODE_EXT" => .Some(.Base64DecodeExt)
+        "HEX_DECODE" => .Some(.HexDecode)
+        "SQL_HEX_DECODE" => .Some(.SqlHexDecode)
+        "MD5" => .Some(.Md5)
+        "REMOVE_NULLS" => .Some(.RemoveNulls)
+        "REPLACE_NULLS" => .Some(.ReplaceNulls)
+        "REPLACE_COMMENTS" => .Some(.ReplaceComments)
+        "NORMALIZE_PATH" => .Some(.NormalizePath)
+        "NORMALIZE_PATH_WIN" => .Some(.NormalizePathWin)
+        "ESCAPE_SEQ_DECODE" => .Some(.EscapeSeqDecode)
+        "JS_DECODE" => .Some(.JsDecode)
+        "CSS_DECODE" => .Some(.CssDecode)
+        _ => .None
+    }
+}
+
+pub fn Transform.apply(t: Transform, d: [u8]) -> Vec<u8> {
+    match t {
+        .None => d.to_vec()
+        .Lowercase => [std.text.ascii_lower(b) for b in d]
+        .UrlDecode => url_decode(d, false)
+        .UrlDecodeUni => url_decode(d, true)
+        .HtmlEntityDecode => html_decode(d)
+        .CompressWhiteSpace => compress_space(d)
+        .CmdLine => cmd_line(d)
+        .Base64Decode => base64(d, false)
+        .Base64DecodeExt => base64(d, true)
+        .HexDecode => hex_decode(d)
+        .SqlHexDecode => sql_hex_decode(d)
+        .Md5 => {
+            let sum = std.crypto.md5(d)
+            [sum[i] for i in 0..16u64]
+        }
+        .RemoveNulls => [b for b in d if b != 0]
+        .ReplaceNulls => [if b == 0 { ' ' } else { b } for b in d]
+        .ReplaceComments => replace_comments(d)
+        .NormalizePath => normalize_path(d, false)
+        .NormalizePathWin => normalize_path(d, true)
+        .EscapeSeqDecode => escape_decode(d, false)
+        .JsDecode => escape_decode(d, true)
+        .CssDecode => css_decode(d)
+    }
+}
+
+/// Value of `n` hex digits at `at`, or `None` when they are not all there.
+priv fn hex_at(d: [u8], at: u64, n: u64) -> Option<u64> {
+    if at + n > d.len() { return .None }
+    let v: u64 = 0
+    for i in at..at + n {
+        let .Some(x) = std.enc.hex_nibble(d[i]) else { return .None }
+        v = v * 16 + x.to_u64()
+    }
+    .Some(v)
+}
+
+/// `%uFFxx` full-width forms fold to ASCII; anything else keeps its low byte, as ModSecurity does.
+priv fn narrow(code: u64) -> u8 {
+    let low = (code & 255).to_u8()
+    if code >= 0xFF01 && code <= 0xFF5E { low + 32 } else { low }
+}
+
+priv fn url_decode(d: [u8], uni: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '%' {
+            if uni && i + 1 < d.len() && (d[i + 1] == 'u' || d[i + 1] == 'U') {
+                if hex_at(d, i + 2, 4) is .Some(code) {
+                    out.push(narrow(code))
+                    i += 6
+                    continue
+                }
+            }
+            if hex_at(d, i + 1, 2) is .Some(v) {
+                out.push(v.to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push(if d[i] == '+' { ' ' } else { d[i] })
+        i += 1
+    }
+    out
+}
+
+priv fn push_code(mut out: Vec<u8>, code: u64) {
+    if code < 256 { out.push(code.to_u8()) } else { let _ = out.push_scalar(code.to_u32()) }
+}
+
+priv fn html_decode(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '&' {
+            let end = i + 1
+            while end < d.len() && end < i + 10 && (std.text.is_ascii_alnum(d[end]) || d[end] == '#') { end += 1 }
+            if entity(d[i + 1..end]) is .Some(code) {
+                push_code(mut out, code)
+                i = if end < d.len() && d[end] == ';' { end + 1 } else { end }
+                continue
+            }
+        }
+        out.push(d[i])
+        i += 1
+    }
+    out
+}
+
+priv fn entity(name: [u8]) -> Option<u64> {
+    if name.len() > 1 && name[0] == '#' {
+        let hex = name[1] == 'x' || name[1] == 'X'
+        if hex {
+            if name.len() == 2 { return .None }
+            return hex_at(name, 2, name.len() - 2)
+        }
+        let v: u64 = 0
+        for i in 1..name.len() {
+            if !std.text.is_ascii_digit(name[i]) { return .None }
+            v = v * 10 + (name[i] - '0').to_u64()
+        }
+        return .Some(v)
+    }
+    match std.text.ascii_lower_str(std.text.from_utf8_lossy(name)) {
+        "lt" => .Some(60)
+        "gt" => .Some(62)
+        "amp" => .Some(38)
+        "quot" => .Some(34)
+        "nbsp" => .Some(160)
+        _ => .None
+    }
+}
+
+priv fn compress_space(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let gap = false
+    for b in d {
+        let space = std.text.is_ascii_space(b) || b == 11 || b == 12 || b == 160
+        if !space { out.push(b) } else if !gap { out.push(' ') }
+        gap = space
+    }
+    out
+}
+
+/// Drops `\ " ' ^`, turns `, ;` into spaces, squeezes spaces, removes spaces before `/ (`, lowercases.
+priv fn cmd_line(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    for b in d {
+        if b == '\\' || b == '"' || b == '\'' || b == '^' { continue }
+        if b == ',' || b == ';' || std.text.is_ascii_space(b) {
+            if out.is_empty() || out[out.len() - 1] != ' ' { out.push(' ') }
+            continue
+        }
+        if (b == '/' || b == '(') && !out.is_empty() && out[out.len() - 1] == ' ' { out.truncate(out.len() - 1) }
+        out.push(std.text.ascii_lower(b))
+    }
+    out
+}
+
+/// Strict decoding keeps the input when it is not base64; the `EXT` form skips foreign characters.
+priv fn base64(d: [u8], forgiving: bool) -> Vec<u8> {
+    let kept: Vec<u8> = if forgiving {
+        [b for b in d if std.text.is_ascii_alnum(b) || b == '+' || b == '/']
+    } else { d.to_vec() }
+    match try std.enc.base64_decode_vec_with(kept, .Standard, .Lenient) {
+        .Ok(v) => v
+        .Err(_) => d.to_vec()
+    }
+}
+
+priv fn hex_decode(d: [u8]) -> Vec<u8> {
+    if d.len() % 2 != 0 { return d.to_vec() }
+    let out: Vec<u8> = Vec.with_capacity(d.len() / 2)
+    for i in 0..d.len() / 2 {
+        let .Some(v) = hex_at(d, i * 2, 2) else { return d.to_vec() }
+        out.push(v.to_u8())
+    }
+    out
+}
+
+priv fn sql_hex_decode(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '0' && i + 1 < d.len() && (d[i + 1] == 'x' || d[i + 1] == 'X') && hex_at(d, i + 2, 2) is .Some(_) {
+            i += 2
+            while hex_at(d, i, 2) is .Some(v) {
+                out.push(v.to_u8())
+                i += 2
+            }
+            continue
+        }
+        out.push(d[i])
+        i += 1
+    }
+    out
+}
+
+/// Each `/* ... */` becomes one space; an unterminated comment swallows the rest.
+priv fn replace_comments(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '/' && i + 1 < d.len() && d[i + 1] == '*' {
+            i += 2
+            while i < d.len() && !(d[i] == '*' && i + 1 < d.len() && d[i + 1] == '/') { i += 1 }
+            i = std.num.min(i + 2, d.len())
+            out.push(' ')
+            continue
+        }
+        out.push(d[i])
+        i += 1
+    }
+    out
+}
+
+/// Resolves `//`, `.` and `..` segments. A `..` that would climb past a relative start is kept.
+priv fn normalize_path(d: [u8], windows: bool) -> Vec<u8> {
+    let src: Vec<u8> = if windows { [if b == '\\' { '/' } else { b } for b in d] } else { d.to_vec() }
+    if src.is_empty() { return src }
+    let rooted = src[0] == '/'
+    let keep: Vec<(u64, u64)> = []
+    let climbs: u64 = 0
+    let start: u64 = 0
+    let trailing = false
+    for i in 0..src.len() + 1 {
+        if i < src.len() && src[i] != '/' { continue }
+        let n = i - start
+        let dot = n == 1 && src[start] == '.'
+        let up = n == 2 && src[start] == '.' && src[start + 1] == '.'
+        if up {
+            if keep.len() > climbs { keep.truncate(keep.len() - 1) } else if !rooted { keep.push((start, i)); climbs += 1 }
+        } else if n > 0 && !dot { keep.push((start, i)) }
+        if i == src.len() { trailing = n == 0 || dot || up }
+        start = i + 1
+    }
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    if rooted { out.push('/') }
+    for k in 0..keep.len() {
+        if k > 0 { out.push('/') }
+        out.push_bytes(src.view_range(keep[k].0, keep[k].1))
+    }
+    if trailing && !keep.is_empty() { out.push('/') }
+    out
+}
+
+/// `\n`, `\xHH` and octal escapes, and for JavaScript `\uHHHH` too. JavaScript drops the backslash of an
+/// unknown escape; ANSI C leaves the escape as it is.
+priv fn escape_decode(d: [u8], js: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '\\' || i + 1 == d.len() {
+            out.push(d[i])
+            i += 1
+            continue
+        }
+        let c = d[i + 1]
+        if c == 'x' && hex_at(d, i + 2, 2) is .Some(v) {
+            out.push(v.to_u8())
+            i += 4
+            continue
+        }
+        if js && c == 'u' && hex_at(d, i + 2, 4) is .Some(v) {
+            out.push(narrow(v))
+            i += 6
+            continue
+        }
+        if c >= '0' && c <= '7' {
+            let v: u64 = 0
+            let n: u64 = 0
+            while n < 3 && i + 1 + n < d.len() && d[i + 1 + n] >= '0' && d[i + 1 + n] <= '7' {
+                v = v * 8 + (d[i + 1 + n] - '0').to_u64()
+                n += 1
+            }
+            out.push((v & 255).to_u8())
+            i += 1 + n
+            continue
+        }
+        let plain = c == '\\' || c == '?' || c == '\'' || c == '"'
+        if !js && !plain && !(c == 'a' || c == 'b' || c == 't' || c == 'n' || c == 'v' || c == 'f' || c == 'r') { out.push('\\') }
+        out.push(match c {
+            'a' => 7
+            'b' => 8
+            't' => 9
+            'n' => 10
+            'v' => 11
+            'f' => 12
+            'r' => 13
+            _ => c
+        })
+        i += 2
+    }
+    out
+}
+
+/// CSS escapes: a backslash and one to six hex digits, with one optional space after them.
+priv fn css_decode(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '\\' || i + 1 == d.len() {
+            out.push(d[i])
+            i += 1
+            continue
+        }
+        let n: u64 = 0
+        while n < 6 && hex_at(d, i + 1 + n, 1) is .Some(_) { n += 1 }
+        if n == 0 {
+            if d[i + 1] != '\n' { out.push(d[i + 1]) }
+            i += 2
+            continue
+        }
+        out.push(narrow(hex_at(d, i + 1, n) ?? 0))
+        i += 1 + n
+        if i < d.len() && std.text.is_ascii_space(d[i]) { i += 1 }
+    }
+    out
+}

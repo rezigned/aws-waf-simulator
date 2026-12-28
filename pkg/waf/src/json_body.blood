@@ -1,0 +1,85 @@
+namespace waf
+
+/// Deeper bodies count as errors, so a hostile one cannot exhaust the stack. AWS documents no limit.
+priv const BODY_DEPTH: u64 = 200
+
+/// Collects the keys and scalar values of a JSON body, up to the first error. `false` means there was one:
+/// bad syntax, a repeated key, a cut-off end, or a root that is not an object or array.
+/// AWS also lets some bad syntax pass, such as a missing comma, with results it leaves open. Here it is an error.
+/// AWS: https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-fields-list.html#waf-rule-statement-request-component-json-body
+priv fn json_elements(d: [u8], paths: Option<Vec<str>>, part: Part, mut out: Vec<Vec<u8>>) -> bool {
+    let start = after_space(d, 0)
+    if start == d.len() || (d[start] != '{' && d[start] != '[') { return false }
+    let .Some(end) = json_element(d, start, "", 0, paths, part, mut out) else { return false }
+    after_space(d, end) == d.len()
+}
+
+/// Reads the element at `start`, whose JSON pointer is `path`, and returns where it ends.
+priv fn json_element(
+    d: [u8], start: u64, path: str, depth: u64, paths: Option<Vec<str>>, part: Part, mut out: Vec<Vec<u8>>,
+) -> Option<u64> {
+    if start >= d.len() || depth > BODY_DEPTH { return .None }
+    if d[start] != '{' && d[start] != '[' {
+        let .Some(end) = scalar_end(d, start) else { return .None }
+        let read: Option<std.json.Value> = try std.json.Value.parse_bytes(d[start..end])
+        let .Some(v) = read else { return .None }
+        if part != .Key && !v.is_null() && listed_path(paths, path) {
+            out.push(std.bytes.of_str(v.as_str() ?? v.encode()))
+        }
+        return .Some(end)
+    }
+    let keyed = d[start] == '{'
+    let close: u8 = if keyed { '}' } else { ']' }
+    let at = after_space(d, start + 1)
+    if at < d.len() && d[at] == close { return .Some(at + 1) }
+    let seen: Map<str, bool> = Map.new()
+    let i: u64 = 0
+    while at < d.len() {
+        let name = "$i"
+        if keyed {
+            if d[at] != '"' { return .None }
+            let .Some(end) = scalar_end(d, at) else { return .None }
+            let read: Option<std.json.Value> = try std.json.Value.parse_bytes(d[at..end])
+            let .Some(v) = read else { return .None }
+            name = v.as_str() ?? ""
+            if seen.get_cloned(name) is .Some(_) { return .None }
+            seen.insert(name.clone(), true)
+            if part != .Value && listed_path(paths, "$path/$name") { out.push(std.bytes.of_str(name)) }
+            at = after_space(d, end)
+            if at == d.len() || d[at] != ':' { return .None }
+            at = after_space(d, at + 1)
+        }
+        let .Some(end) = json_element(d, at, "$path/$name", depth + 1, paths, part, mut out) else { return .None }
+        at = after_space(d, end)
+        if at == d.len() { return .None }
+        if d[at] == close { return .Some(at + 1) }
+        if d[at] != ',' { return .None }
+        at = after_space(d, at + 1)
+        i += 1
+    }
+    .None
+}
+
+/// Where the string, number or word at `start` ends, or `None` when the body stops first.
+priv fn scalar_end(d: [u8], start: u64) -> Option<u64> {
+    let i = start
+    if d[i] == '"' {
+        i += 1
+        while i < d.len() && d[i] != '"' { i += if d[i] == '\\' { 2 } else { 1 } }
+        return if i < d.len() { .Some(i + 1) } else { .None }
+    }
+    while i < d.len() {
+        let c = d[i]
+        if c == ',' || c == ']' || c == '}' || is_space(c) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn after_space(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() && is_space(d[i]) { i += 1 }
+    i
+}

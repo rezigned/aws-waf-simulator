@@ -1,0 +1,808 @@
+namespace waf
+
+/// `get-web-acl` prints `SearchString` as base64 while the console shows plain text. `Auto` picks base64
+/// only when every search string in a document decodes to printable text, and judges the web ACL and the
+/// shared resources separately because they may come from different tools.
+@derive(Copy, Eq, Show)
+pub enum SearchEncoding { Auto, Plain, Base64 }
+
+@derive(Copy)
+pub struct Options { pub search: SearchEncoding = SearchEncoding.Auto }
+
+priv const DEPTH_LIMIT: u64 = 32
+priv const NO_ACCOUNT: str = "000000000000"
+
+priv struct Build {
+    rules: Vec<Rule>
+    nodes: Vec<Node>
+    ops: Vec<Op>
+    sources: Vec<str>
+    scopes: Vec<str>
+    warnings: Vec<str>
+    overrides: Vec<Finding>
+    /// How to read `SearchString` in the document being compiled, and in the shared resources.
+    base64: bool
+    shared_base64: bool
+    body_limit: u64
+}
+
+/// Where a rule sits: its group's path prefix, its label prefix and the overrides that apply to it.
+priv struct Place { path: str, scope: str, in_group: bool, overrides: Vec<(str, Action)> }
+
+/// Compiles a web ACL. `doc` may be a bare ACL, `get-web-acl` output, a CloudFormation resource or
+/// template, a rule group, a rule array or a single rule. `shared` holds IP sets, regex pattern sets and
+/// rule groups the ACL refers to by ARN; they may also sit next to the ACL in `doc`.
+/// Values a CloudFormation template leaves to the deployment make a statement `Unknown`.
+pub fn compile(doc: std.json.Value, shared: std.json.Value, options: Options) -> Plan fails { Invalid } {
+    let .Some(filled) = settle(doc) else { return compile_document(doc, shared, options)? }
+    let plan = compile_document(filled.doc, shared, options)?
+    let acls = web_acls(filled.doc)
+    if acls.len() > 1 {
+        plan.outline.warnings.push("This template has ${acls.len()} web ACLs. Showing the first, \"${acls[0]}\". To see another, remove the ones above it.")
+    }
+    if !filled.defaults.is_empty() {
+        plan.outline.warnings.push("Used the template's defaults for ${std.text.join(filled.defaults, ", ")}. A deployment can change them.")
+    }
+    plan
+}
+
+priv fn compile_document(doc: std.json.Value, shared: std.json.Value, options: Options) -> Plan fails { Invalid } {
+    let acl = locate(doc)?
+    let name = text_of(acl, "Name", "WebACL")? ?? "web-acl"
+    let account = account_in(doc)
+    let scope = text_of(acl, "LabelNamespace", "WebACL")? ?? "awswaf:$account:webacl:$name:"
+    let base64 = is_base64(doc, options.search)
+    let shared_base64 = is_base64(shared, options.search)
+    let b = Build { rules: [], nodes: [], ops: [], sources: [], scopes: [], warnings: [], overrides: [], base64, shared_base64, body_limit: body_limit_of(acl) }
+    let default_action: Action = .Allow
+    if acl.get_view("DefaultAction") is .Some(d) {
+        default_action = action_of(d, "WebACL.DefaultAction")?
+        if !(default_action is .Allow | .Block) {
+            fail bad("WebACL.DefaultAction", "the default action must be Allow or Block")
+        }
+    } else {
+        b.warnings.push("No DefaultAction in the document, so requests that match nothing are allowed.")
+    }
+    let place = Place { path: "", scope, in_group: false, overrides: [] }
+    let chain = if acl.is_array() {
+        rules_in(mut b, acl, doc, shared, place, "Rules")?
+    } else if acl.get_view("Rules") is .Some(rules) {
+        rules_in(mut b, rules, doc, shared, place, "Rules")?
+    } else if acl.get_view("Statement") is .Some(_) {
+        let only: Vec<u64> = [rule_in(mut b, acl, doc, shared, place, "Rule")?]
+        only
+    } else { [] }
+    let Build { rules, nodes, ops, sources, scopes, warnings, overrides, .. } = move b
+    let plan = Plan {
+        outline: Outline {
+            name
+            default_action
+            search_strings: if base64 { "base64" } else { "plain" }
+            chain
+            rules
+            nodes
+            warnings
+            findings: []
+        }
+        ops
+        sources
+        scopes
+    }
+    let found = findings(plan)
+    found.append_move(move overrides)
+    plan.outline.findings = found
+    plan
+}
+
+/// The ids of a template's web ACLs. `locate` picks the first.
+priv fn web_acls(doc: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(all) = doc.get_view("Resources") else { return out }
+    if all is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if type_of(values[i]) == "AWS::WAFv2::WebACL" && values[i].get_view("Properties") is .Some(_) { out.push(keys[i].clone()) }
+        }
+    }
+    out
+}
+
+priv fn locate(doc: std.json.Value) -> view std.json.Value fails { Invalid } {
+    if doc.is_array() { return doc }
+    if !doc.is_object() { fail bad("$", "expected a web ACL object or an array of rules") }
+    if doc.get_view("WebACL") is .Some(v) { if v.is_object() { return v } }
+    if doc.get_view("RuleGroup") is .Some(v) { if v.is_object() { return v } }
+    if doc.get_view("Properties") is .Some(v) { return v }
+    if doc.get_view("Resources") is .Some(all) {
+        for id in web_acls(doc) {
+            if all.get_view(id) is .Some(r) { if r.get_view("Properties") is .Some(p) { return p } }
+        }
+        fail bad("Resources", "the template has no AWS::WAFv2::WebACL resource")
+    }
+    if doc.get_view("Rules") is .Some(_) { return doc }
+    if doc.get_view("Statement") is .Some(_) { return doc }
+    if doc.get_view("DefaultAction") is .Some(_) { return doc }
+    fail bad("$", "found no Rules, WebACL, RuleGroup or CloudFormation web ACL")
+}
+
+/// The account number from the first WAF ARN in the document; it only affects label prefixes.
+priv fn account_in(doc: std.json.Value) -> str {
+    let text = doc.encode()
+    let at = std.text.find(text, ":wafv2:") catch { NotFound { .. } => { return NO_ACCOUNT } }
+    let head = text[at..text.floor_char_boundary(std.num.min(at + 60, text.len()))].clone()
+    let parts = head.split(":")
+    if parts.len() > 3 && !parts[3].is_empty() { parts[3].clone() } else { NO_ACCOUNT }
+}
+
+/// How much of a body is inspected: 16 KB unless configured, as for CloudFront. A load balancer's default is 8 KB.
+/// AWS: https://docs.aws.amazon.com/waf/latest/developerguide/waf-oversize-request-components.html
+priv fn body_limit_of(acl: std.json.Value) -> u64 {
+    let limit: u64 = 16384
+    let .Some(cfg) = acl.get_view("AssociationConfig") else { return limit }
+    let .Some(body) = cfg.get_view("RequestBody") else { return limit }
+    if body is .Object { values, .. } {
+        for i in 0..values.len() {
+            let .Some(size) = values[i].get_view("DefaultSizeInspectionLimit") else { continue }
+            limit = match size.as_str() ?? "" {
+                "KB_32" => 32768
+                "KB_48" => 49152
+                "KB_64" => 65536
+                _ => 16384
+            }
+        }
+    }
+    limit
+}
+
+priv fn collect_search(v: std.json.Value, mut out: Vec<str>) {
+    match v {
+        .List { items } => for i in 0..items.len() { collect_search(items[i], mut out) }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "SearchString" {
+                    if values[i].as_str() is .Some(s) { out.push(s) }
+                } else { collect_search(values[i], mut out) }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn is_base64(doc: std.json.Value, search: SearchEncoding) -> bool {
+    match search {
+        .Plain => false
+        .Base64 => true
+        .Auto => looks_base64(doc)
+    }
+}
+
+priv fn looks_base64(doc: std.json.Value) -> bool {
+    let found: Vec<str> = []
+    collect_search(doc, mut found)
+    if found.is_empty() { return false }
+    for s in found {
+        let .Some(raw) = decode_base64(s) else { return false }
+        if raw.is_empty() || !std.bytes.is_valid_utf8(raw) { return false }
+        for c in raw { if c < 32 && c != '\t' && c != '\n' && c != '\r' { return false } }
+    }
+    true
+}
+
+priv fn decode_base64(s: str) -> Option<Vec<u8>> { try std.enc.base64_decode_vec(std.bytes.of_str(s), .Standard) }
+
+/// AWS: https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-action.html
+priv fn action_of(v: std.json.Value, at: str) -> Action fails { Invalid } {
+    if waiting_on(v) is .Some(x) && is_function(v) { fail left_open(at, x) }
+    if v is .Object { keys, .. } {
+        if keys.len() == 1 {
+            match keys[0] {
+                "Allow" => { return .Allow }
+                "Block" => { return .Block }
+                "Count" => { return .Count }
+                "Captcha" => { return .Captcha }
+                "Challenge" => { return .Challenge }
+                "Monetize" => { return .Monetize }
+                _ => {}
+            }
+        }
+    }
+    fail bad(at, "expected one of Allow, Block, Count, Captcha, Challenge or Monetize")
+}
+
+/// Finds a referenced resource by ARN or, failing that, by the name inside the ARN.
+priv fn resource(v: std.json.Value, plural: str, single: str, arn: str) -> Option<view std.json.Value> {
+    if v.is_array() {
+        for i in 0..v.len() {
+            let .Some(x) = v.at_view(i) else { continue }
+            if resource(x, plural, single, arn) is .Some(hit) { return .Some(hit) }
+        }
+        return .None
+    }
+    for by_name in [false, true] {
+        if v.get_view(plural) is .Some(list) {
+            for i in 0..list.len() {
+                let .Some(x) = list.at_view(i) else { continue }
+                if refers(x, arn, by_name) { return .Some(x) }
+            }
+        }
+        if v.get_view(single) is .Some(x) { if refers(x, arn, by_name) { return .Some(x) } }
+    }
+    .None
+}
+
+/// A resource next to the web ACL or, failing that, among the shared ones.
+priv fn referenced(doc: std.json.Value, shared: std.json.Value, plural: str, single: str, arn: str) -> Option<view std.json.Value> {
+    if resource(doc, plural, single, arn) is .Some(x) { return .Some(x) }
+    resource(shared, plural, single, arn)
+}
+
+priv fn refers(x: std.json.Value, arn: str, by_name: bool) -> bool {
+    if arn.is_empty() { return false }
+    if by_name {
+        let name = name_of(x)
+        return !name.is_empty() && name == arn_name(arn)
+    }
+    let .Some(a) = x.get_view("ARN") else { return false }
+    (a.as_str() ?? "") == arn
+}
+
+/// What to call a resource: its own name or, without one, the name in its ARN.
+priv fn shown_name(x: std.json.Value, arn: str) -> str {
+    let name = name_of(x)
+    if name.is_empty() { arn_name(arn) } else { name }
+}
+
+/// `name` from `arn:aws:wafv2:region:account:regional/ipset/name/id`; other text is its own name.
+priv fn arn_name(arn: str) -> str {
+    let parts = arn.split("/")
+    if parts.len() >= 3 { parts[2].clone() } else { arn.clone() }
+}
+
+priv fn arn_account(arn: str) -> str {
+    let parts = arn.split(":")
+    if parts.len() >= 5 { parts[4].clone() } else { NO_ACCOUNT }
+}
+
+/// Compiles rules and returns their ids, lowest priority number first. Priorities must be unique.
+/// AWS: https://docs.aws.amazon.com/waf/latest/developerguide/web-acl-processing-order.html
+priv fn rules_in(
+    mut b: Build, list: std.json.Value, doc: std.json.Value, shared: std.json.Value, place: Place, at: str,
+) -> Vec<u64> fails { Invalid } {
+    if !list.is_array() { fail bad(at, "expected an array of rules") }
+    let ids: Vec<u64> = []
+    for i in 0..list.len() {
+        let .Some(r) = list.at_view(i) else { continue }
+        ids.push(rule_in(mut b, r, doc, shared, place, "$at[$i]")?)
+    }
+    for i in 0..ids.len() {
+        for j in 0..i {
+            if b.rules[ids[i]].name == b.rules[ids[j]].name {
+                fail bad("$at[$i].Name", "two rules are named \"${b.rules[ids[i]].name}\"")
+            }
+            if b.rules[ids[i]].priority == b.rules[ids[j]].priority {
+                b.warnings.push("Rules \"${b.rules[ids[j]].path}\" and \"${b.rules[ids[i]].path}\" share priority ${b.rules[ids[i]].priority}. AWS rejects that.")
+            }
+        }
+    }
+    let order: Vec<(u64, u64)> = [(b.rules[id].priority, id) for id in ids]
+    order.sort_by { (x: (u64, u64), y: (u64, u64)) -> Ordering => if x.0 == y.0 { x.1.cmp(y.1) } else { x.0.cmp(y.0) } }
+    [o.1 for o in order]
+}
+
+priv fn rule_in(
+    mut b: Build, v: std.json.Value, doc: std.json.Value, shared: std.json.Value, place: Place, at: str,
+) -> u64 fails { Invalid } {
+    if !v.is_object() { fail bad(at, "expected a rule object") }
+    if is_function(v) { fail left_open(at, waiting_on(v) ?? "") }
+    let .Some(name) = text_of(v, "Name", at)? else { fail bad("$at.Name", "every rule needs a name") }
+    let priority = number_of(v, "Priority", at)? ?? 0
+    let path = "${place.path}$name"
+    let .Some(statement) = v.get_view("Statement") else { fail bad("$at.Statement", "the rule has no statement") }
+    let labels: Vec<str> = []
+    if v.get_view("RuleLabels") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(l) = list.at_view(i) else { continue }
+            if text_of(l, "Name", "$at.RuleLabels[$i]")? is .Some(label) { labels.push("${place.scope}$label") }
+        }
+    }
+    let id = b.rules.len()
+    b.rules.push(Rule {
+        id, name, path: path.clone(), priority, action: .None, overridden: .None, count_only: false
+        labels, root: .None, group: .None
+    })
+    b.scopes.push(place.scope.clone())
+    let managed = statement.get_view("ManagedRuleGroupStatement")
+    let own = statement.get_view("RuleGroupReferenceStatement")
+    if managed is .Some(g) {
+        group_in(mut b, id, v, g, true, doc, shared, place, at)?
+        return id
+    }
+    if own is .Some(g) {
+        group_in(mut b, id, v, g, false, doc, shared, place, at)?
+        return id
+    }
+    let .Some(raw) = v.get_view("Action") else {
+        fail bad("$at.Action", "a rule that is not a rule group needs an Action")
+    }
+    let action = action_of(raw, "$at.Action")?
+    for o in place.overrides {
+        if o.0 == b.rules[id].name && o.1 != action {
+            b.rules[id].overridden = .Some(action)
+            action = o.1
+        }
+    }
+    b.rules[id].action = .Some(action)
+    let root = statement_in(mut b, statement, doc, shared, place.scope, "$at.Statement", 0)?
+    b.rules[id].root = .Some(root)
+    id
+}
+
+/// Compiles a rule group reference with its overrides. `OverrideAction` changes what the group returns;
+/// `RuleActionOverrides` changes the rules inside it.
+/// AWS: https://docs.aws.amazon.com/waf/latest/developerguide/web-acl-rule-group-override-options.html
+priv fn group_in(
+    mut b: Build, id: u64, v: std.json.Value, g: std.json.Value, managed: bool,
+    doc: std.json.Value, shared: std.json.Value, place: Place, at: str,
+) fails { Invalid } {
+    if v.get_view("OverrideAction") is .Some(o) { b.rules[id].count_only = o.get_view("Count") is .Some(_) }
+    if v.get_view("Action") is .Some(_) {
+        b.warnings.push("Rule \"${b.rules[id].path}\" is a rule group, so its Action is ignored. Use OverrideAction.")
+    }
+    if g.get_view("ScopeDownStatement") is .Some(s) {
+        let root = statement_in(mut b, s, doc, shared, place.scope, "$at.ScopeDownStatement", 0)?
+        b.rules[id].root = .Some(root)
+    }
+    let overrides: Vec<(str, Action)> = []
+    if g.get_view("ExcludedRules") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { continue }
+            if text_of(x, "Name", at)? is .Some(n) { overrides.push((n, .Count)) }
+        }
+    }
+    if g.get_view("RuleActionOverrides") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { continue }
+            let .Some(n) = text_of(x, "Name", at)? else { continue }
+            let here = "$at.RuleActionOverrides[$i].ActionToUse"
+            let .Some(to) = x.get_view("ActionToUse") else { fail bad(here, "the override names no action") }
+            overrides.push((n, action_of(to, here)?))
+        }
+    }
+    let name = text_of(g, "Name", at)? ?? ""
+    let vendor = text_of(g, "VendorName", at)? ?? "AWS"
+    // CloudFormation may hold an intrinsic such as Fn::GetAtt here, which names nothing resolvable.
+    let arn = arn_text(g)
+    let key = if managed { name.clone() } else { arn.clone() }
+    let title = if managed { "$vendor/$name" } else { arn_name(arn) }
+    let from_shared = resource(doc, "RuleGroups", "RuleGroup", key) is .None
+    let body = referenced(doc, shared, "RuleGroups", "RuleGroup", key)
+    let scope = if managed {
+        "awswaf:managed:${std.text.ascii_lower_str(vendor)}:"
+    } else { "awswaf:${arn_account(arn)}:rulegroup:$title:" }
+    if body is .Some(found) {
+        if !managed { title = shown_name(found, arn) }
+        if text_of(found, "LabelNamespace", at)? is .Some(ns) { scope = ns }
+    }
+    let members: Vec<u64> = []
+    let resolved = false
+    if place.in_group {
+        b.warnings.push("Rule \"${b.rules[id].path}\" nests a rule group in a rule group, which AWS does not allow.")
+    } else if body is .Some(found) {
+        if found.get_view("Rules") is .Some(rules) && !is_function(rules) {
+            let inner = Place { path: "${b.rules[id].path}/", scope: scope.clone(), in_group: true, overrides: overrides.clone() }
+            let outer = b.base64
+            if from_shared { b.base64 = b.shared_base64 }
+            members = rules_in(mut b, rules, doc, shared, inner, "RuleGroup($title).Rules")?
+            b.base64 = outer
+            resolved = true
+        }
+    }
+    if resolved {
+        for o in overrides {
+            if !members.any({ m => b.rules[m].name == o.0 }) {
+                b.overrides.push(Finding {
+                    kind: .UnusedOverride, rule: id, others: []
+                    detail: "The group has no rule named \"${o.0}\", so the override for it does nothing."
+                })
+            }
+            for m in members {
+                if b.rules[m].name == o.0 && b.rules[m].action == .Some(o.1) && b.rules[m].overridden is .None {
+                    b.overrides.push(Finding {
+                        kind: .UnusedOverride, rule: id, others: [m]
+                        detail: "\"${o.0}\" already has that action, so the override for it does nothing."
+                    })
+                }
+            }
+        }
+    }
+    let endings: Vec<Action> = []
+    if !resolved {
+        endings = [.Block, .Captcha, .Challenge]
+        // AWS's own groups allow or charge only when an override says so. Someone else's may do anything.
+        for a in [Action.Monetize, Action.Allow] {
+            if !managed || overrides.any({ o => o.1 == a }) { endings.push(a) }
+        }
+    }
+    b.scopes[id] = scope
+    b.rules[id].group = .Some(Group { title, managed, resolved, endings, members })
+}
+
+priv fn arn_text(v: std.json.Value) -> str {
+    if v.get_view("ARN") is .Some(a) { return a.as_str() ?? "" }
+    if v.get_view("Arn") is .Some(a) { return a.as_str() ?? "" }
+    ""
+}
+
+priv fn add(mut b: Build, title: str, detail: str, move op: Op) -> u64 {
+    let id = b.nodes.len()
+    b.nodes.push(Node { id, title: title.clone(), detail: detail.clone(), kids: [] })
+    b.ops.push(op)
+    b.sources.push("")
+    id
+}
+
+priv fn opaque(mut b: Build, title: str, detail: str, why: str) -> u64 {
+    add(mut b, title, detail, .Opaque { why: why.clone(), opens: "" })
+}
+
+priv fn statement_in(
+    mut b: Build, v: std.json.Value, doc: std.json.Value, shared: std.json.Value, scope: str, at: str, depth: u64,
+) -> u64 fails { Invalid } {
+    let id = statement_body(mut b, v, doc, shared, scope, at, depth)?
+    b.sources[id] = v.encode()
+    id
+}
+
+priv fn statement_body(
+    mut b: Build, v: std.json.Value, doc: std.json.Value, shared: std.json.Value, scope: str, at: str, depth: u64,
+) -> u64 fails { Invalid } {
+    if depth > DEPTH_LIMIT { fail bad(at, "statements are nested too deeply") }
+    let .Object { keys, values } = v else { fail bad(at, "expected a statement object") }
+    if keys.len() != 1 { fail bad(at, "a statement holds exactly one statement type, found ${keys.len()}") }
+    let s: view std.json.Value = values[0]
+    let here = "$at.${keys[0]}"
+    if !listed(" AndStatement OrStatement NotStatement RateBasedStatement ManagedRuleGroupStatement RuleGroupReferenceStatement ", keys[0]) {
+        if waiting_on(s) is .Some(x) {
+            let why = "It depends on $x, which the template leaves to the deployment."
+            // A geo statement labels requests whatever its countries are.
+            let opens = if keys[0] != "GeoMatchStatement" { "" } else if s.get_view("ForwardedIPConfig") is .Some(_) { "awswaf:forwardedip:geo:" } else { "awswaf:clientip:geo:" }
+            return add(mut b, keys[0], "depends on $x", .Opaque { why, opens })
+        }
+    }
+    match keys[0] {
+        "AndStatement" => {
+            let id = add(mut b, "AND", "every condition must match", .All)
+            let kids = statements_in(mut b, s, doc, shared, scope, here, depth)?
+            b.nodes[id].kids = kids
+            id
+        }
+        "OrStatement" => {
+            let id = add(mut b, "OR", "any condition may match", .Any)
+            let kids = statements_in(mut b, s, doc, shared, scope, here, depth)?
+            b.nodes[id].kids = kids
+            id
+        }
+        "NotStatement" => {
+            let id = add(mut b, "NOT", "inverts its condition", .Invert)
+            let .Some(inner) = s.get_view("Statement") else { fail bad(here, "NotStatement has no Statement") }
+            let kid = statement_in(mut b, inner, doc, shared, scope, here, depth + 1)?
+            b.nodes[id].kids = [kid]
+            id
+        }
+        "ByteMatchStatement" => {
+            let (look, seen) = look_in(b, s, here)?
+            let (how, word) = position_of(text_of(s, "PositionalConstraint", here)? ?? "", here)?
+            let needle = needle_of(b, s, here)?
+            let detail = "$seen $word \"${preview(needle)}\""
+            let .Some(l) = move look else { return opaque(mut b, "Byte match", detail, "This request component is not simulated.") }
+            add(mut b, "Byte match", detail, .Bytes { look: l, how, needle })
+        }
+        "RegexMatchStatement" => {
+            let (look, seen) = look_in(b, s, here)?
+            let pattern = text_of(s, "RegexString", here)? ?? ""
+            regex_node(mut b, move look, "Regex match", "$seen matches /${pattern}/", [pattern])
+        }
+        "RegexPatternSetReferenceStatement" => {
+            let (look, seen) = look_in(b, s, here)?
+            let arn = arn_text(s)
+            let title = "Regex set ${arn_name(arn)}"
+            let .Some(found) = referenced(doc, shared, "RegexPatternSets", "RegexPatternSet", arn) else {
+                return opaque(mut b, title, seen, "Add this regex pattern set to the referenced resources to evaluate it.")
+            }
+            title = "Regex set ${shown_name(found, arn)}"
+            let patterns: Vec<str> = []
+            for key in ["RegularExpressionList", "RegularExpressions"] {
+                let .Some(list) = found.get_view(key) else { continue }
+                if waiting_on(list) is .Some(x) { return opaque(mut b, title, seen, "It depends on $x, which the template leaves to the deployment.") }
+                for i in 0..list.len() {
+                    let .Some(x) = list.at_view(i) else { continue }
+                    if x.as_str() is .Some(p) { patterns.push(p) } else if text_of(x, "RegexString", here)? is .Some(p) { patterns.push(p) }
+                }
+            }
+            regex_node(mut b, move look, title, "$seen matches any of ${patterns.len()} patterns", patterns)
+        }
+        "SizeConstraintStatement" => {
+            let (look, seen) = look_in(b, s, here)?
+            let (cmp, sign) = compare_of(text_of(s, "ComparisonOperator", here)? ?? "", here)?
+            let .Some(size) = number_of(s, "Size", here)? else { fail bad("$here.Size", "the size is missing") }
+            let detail = "size of $seen $sign $size bytes"
+            let .Some(l) = move look else { return opaque(mut b, "Size", detail, "This request component is not simulated.") }
+            add(mut b, "Size", detail, .Size { look: l, cmp, size })
+        }
+        "IPSetReferenceStatement" => ip_set_in(mut b, s, doc, shared, here)?
+        "GeoMatchStatement" => {
+            let countries = strings_of(s, "CountryCodes", here)?
+            let via = forwarded_in(s, "ForwardedIPConfig", here)?
+            let detail = "country in ${std.text.join(countries, ", ")}${via_text(via)}"
+            add(mut b, "Geo match", detail, .Geo { countries, via })
+        }
+        "AsnMatchStatement" => {
+            let numbers: Vec<u64> = []
+            if s.get_view("AsnList") is .Some(list) {
+                for i in 0..list.len() {
+                    let .Some(x) = list.at_view(i) else { continue }
+                    if x.as_u64() is .Some(n) { numbers.push(n) }
+                }
+            }
+            let via = forwarded_in(s, "ForwardedIPConfig", here)?
+            let shown: Vec<str> = ["$n" for n in numbers]
+            add(mut b, "ASN match", "ASN in ${std.text.join(shown, ", ")}${via_text(via)}", .Asn { numbers, via })
+        }
+        "LabelMatchStatement" => {
+            let key = text_of(s, "Key", here)? ?? ""
+            if key.is_empty() { fail bad("$here.Key", "the label key is missing") }
+            let by_namespace = match text_of(s, "Scope", here)? ?? "" {
+                "LABEL" => false
+                "NAMESPACE" => true
+                _ => fail bad("$here.Scope", "expected LABEL or NAMESPACE")
+            }
+            let word = if by_namespace { "namespace" } else { "label" }
+            add(mut b, "Label match", "$word $key", .Label { key, by_namespace, scope: scope.clone() })
+        }
+        "RateBasedStatement" => {
+            let id = if waiting_on(s) is .Some(x) {
+                add(mut b, "Rate limit", "depends on $x", .Rate { limit: .None, window: 300, via: .None })
+            } else {
+                let .Some(limit) = number_of(s, "Limit", here)? else { fail bad("$here.Limit", "the rate limit is missing") }
+                let window = number_of(s, "EvaluationWindowSec", here)? ?? 300
+                if window != 60 && window != 120 && window != 300 && window != 600 { fail bad("$here.EvaluationWindowSec", "expected 60, 120, 300 or 600") }
+                let by = text_of(s, "AggregateKeyType", here)? ?? "IP"
+                let via = forwarded_in(s, "ForwardedIPConfig", here)?
+                add(mut b, "Rate limit", "more than $limit requests in ${window}s per $by${via_text(via)}", .Rate { limit: .Some(limit), window, via })
+            }
+            if s.get_view("ScopeDownStatement") is .Some(inner) {
+                let kid = statement_in(mut b, inner, doc, shared, scope, here, depth + 1)?
+                b.nodes[id].kids = [kid]
+            }
+            id
+        }
+        "SqliMatchStatement" => {
+            let (_, seen) = look_in(b, s, here)?
+            opaque(mut b, "SQL injection", seen, "AWS does not publish its SQL injection detector. Set an assumption to choose a result.")
+        }
+        "XssMatchStatement" => {
+            let (_, seen) = look_in(b, s, here)?
+            opaque(mut b, "Cross-site scripting", seen, "AWS does not publish its XSS detector. Set an assumption to choose a result.")
+        }
+        "ManagedRuleGroupStatement" | "RuleGroupReferenceStatement" => fail bad(here, "a rule group cannot be nested in another statement")
+        _ => {
+            b.warnings.push("${keys[0]} at $at is not supported, so its result is unknown.")
+            opaque(mut b, keys[0], "", "This statement type is not simulated.")
+        }
+    }
+}
+
+priv fn statements_in(
+    mut b: Build, s: std.json.Value, doc: std.json.Value, shared: std.json.Value, scope: str, at: str, depth: u64,
+) -> Vec<u64> fails { Invalid } {
+    let .Some(list) = s.get_view("Statements") else { fail bad(at, "Statements is missing") }
+    if list.len() < 2 { fail bad("$at.Statements", "AND and OR need at least two statements") }
+    let kids: Vec<u64> = []
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { fail bad("$at.Statements", "expected an array") }
+        kids.push(statement_in(mut b, x, doc, shared, scope, "$at.Statements[$i]", depth + 1)?)
+    }
+    kids
+}
+
+priv fn regex_node(mut b: Build, move look: Option<Look>, title: str, detail: str, patterns: Vec<str>) -> u64 {
+    let .Some(l) = move look else { return opaque(mut b, title, detail, "This request component is not simulated.") }
+    let matchers: Vec<regex.Matcher> = []
+    for p in patterns {
+        let built = try regex.Matcher.compile_with_unicode(p, regex.ascii(), .{ unicode: false, budget: .Runtime })
+        match move built {
+            .Ok(m) => matchers.push(m)
+            .Err(e) => {
+                b.warnings.push("Regex /$p/ is not supported: ${e.why}.")
+                return opaque(mut b, title, detail, "Unsupported regex: ${e.why}.")
+            }
+        }
+    }
+    add(mut b, title, detail, .Regex { look: l, matchers })
+}
+
+priv fn ip_set_in(
+    mut b: Build, s: std.json.Value, doc: std.json.Value, shared: std.json.Value, at: str,
+) -> u64 fails { Invalid } {
+    let arn = arn_text(s)
+    let via = forwarded_in(s, "IPSetForwardedIPConfig", at)?
+    let title = "IP set ${arn_name(arn)}"
+    let .Some(found) = referenced(doc, shared, "IPSets", "IPSet", arn) else {
+        return opaque(mut b, title, "address in set${via_text(via)}", "Add this IP set to the referenced resources to evaluate it.")
+    }
+    title = "IP set ${shown_name(found, arn)}"
+    if found.get_view("Addresses") is .Some(list) {
+        if waiting_on(list) is .Some(x) {
+            return opaque(mut b, title, "address in set${via_text(via)}", "It depends on $x, which the template leaves to the deployment.")
+        }
+    }
+    let ranges: Vec<Cidr> = []
+    for text in strings_of(found, "Addresses", title)? {
+        let .Some(c) = Cidr.parse(text) else { fail bad("IPSet(${arn_name(arn)}).Addresses", "\"$text\" is not a CIDR block") }
+        ranges.push(c)
+    }
+    add(mut b, title, "address in ${ranges.len()} ranges${via_text(via)}", .Address { ranges, via })
+}
+
+priv fn via_text(via: Option<Forwarded>) -> str {
+    match via {
+        .Some(f) => " (from ${f.header})"
+        .None => ""
+    }
+}
+
+priv fn forwarded_in(s: std.json.Value, key: str, at: str) -> Option<Forwarded> fails { Invalid } {
+    let .Some(f) = s.get_view(key) else { return .None }
+    if f.is_null() { return .None }
+    let .Some(header) = text_of(f, "HeaderName", at)? else { fail bad("$at.$key.HeaderName", "the header name is missing") }
+    let fallback = Truth.of((text_of(f, "FallbackBehavior", at)? ?? "NO_MATCH") == "MATCH")
+    let spot: Spot = match text_of(f, "Position", at)? ?? "FIRST" {
+        "LAST" => .Last
+        "ANY" => .Any
+        _ => .First
+    }
+    .Some(Forwarded { header, fallback, spot })
+}
+
+priv fn needle_of(b: Build, s: std.json.Value, at: str) -> Vec<u8> fails { Invalid } {
+    if text_of(s, "SearchStringBase64", at)? is .Some(t) {
+        let .Some(raw) = decode_base64(t) else { fail bad("$at.SearchStringBase64", "not valid base64") }
+        return raw
+    }
+    let .Some(t) = text_of(s, "SearchString", at)? else { fail bad("$at.SearchString", "the search string is missing") }
+    if !b.base64 { return std.bytes.of_str(t) }
+    let .Some(raw) = decode_base64(t) else { fail bad("$at.SearchString", "not valid base64") }
+    raw
+}
+
+/// Printable form of raw bytes, cut to a length that fits a graph node.
+priv fn preview(d: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(d)
+    if text.len() <= 60 { return text }
+    "${text[0..text.floor_char_boundary(57)]}..."
+}
+
+priv fn position_of(s: str, at: str) -> (Position, str) fails { Invalid } {
+    match s {
+        "EXACTLY" => (.Exactly, "is exactly")
+        "STARTS_WITH" => (.StartsWith, "starts with")
+        "ENDS_WITH" => (.EndsWith, "ends with")
+        "CONTAINS" => (.Contains, "contains")
+        "CONTAINS_WORD" => (.ContainsWord, "contains the word")
+        _ => fail bad("$at.PositionalConstraint", "unknown constraint \"$s\"")
+    }
+}
+
+priv fn compare_of(s: str, at: str) -> (Compare, str) fails { Invalid } {
+    match s {
+        "EQ" => (.Eq, "=")
+        "NE" => (.Ne, "≠")
+        "LE" => (.Le, "≤")
+        "LT" => (.Lt, "<")
+        "GE" => (.Ge, "≥")
+        "GT" => (.Gt, ">")
+        _ => fail bad("$at.ComparisonOperator", "unknown operator \"$s\"")
+    }
+}
+
+priv fn fallback_of(v: std.json.Value, key: str, missing: Fallback, at: str) -> Fallback fails { Invalid } {
+    match text_of(v, key, at)? ?? "" {
+        "MATCH" => .Match
+        "NO_MATCH" => .NoMatch
+        "CONTINUE" | "EVALUATE_AS_STRING" => .Continue
+        _ => missing
+    }
+}
+
+priv fn part_of(v: std.json.Value, at: str) -> Part fails { Invalid } {
+    match text_of(v, "MatchScope", at)? ?? "ALL" {
+        "KEY" => .Key
+        "VALUE" => .Value
+        _ => .Both
+    }
+}
+
+priv fn pick_of(v: std.json.Value, only: str, except: str, at: str) -> Pick fails { Invalid } {
+    let .Some(p) = v.get_view("MatchPattern") else { return .Every }
+    if p.get_view(only) is .Some(_) { return .Only(strings_of(p, only, at)?) }
+    if p.get_view(except) is .Some(_) { return .Except(strings_of(p, except, at)?) }
+    .Every
+}
+
+/// The component a statement inspects and how to describe it. The look is `None` when the component or a
+/// transformation is not simulated.
+priv fn look_in(b: Build, s: std.json.Value, at: str) -> (Option<Look>, str) fails { Invalid } {
+    let .Some(f) = s.get_view("FieldToMatch") else { fail bad("$at.FieldToMatch", "the statement inspects nothing") }
+    let here = "$at.FieldToMatch"
+    let .Object { keys, values } = f else { fail bad(here, "expected an object") }
+    if keys.len() != 1 { fail bad(here, "expected exactly one request component") }
+    let v: view std.json.Value = values[0]
+    let limit = b.body_limit
+    let picked: (Option<Field>, str) = match keys[0] {
+        "Method" => (.Some(.Method), "method")
+        "UriPath" => (.Some(.UriPath), "URI path")
+        "QueryString" => (.Some(.QueryString), "query string")
+        "UriFragment" => (.Some(.Fragment { missing: fallback_of(v, "FallbackBehavior", .NoMatch, here)? }), "URI fragment")
+        "SingleHeader" => {
+            let name = text_of(v, "Name", here)? ?? ""
+            let shown = "header $name"
+            (.Some(.OneHeader(name)), shown)
+        }
+        "SingleQueryArgument" => {
+            let name = text_of(v, "Name", here)? ?? ""
+            let shown = "query argument $name"
+            (.Some(.OneQueryArg(name)), shown)
+        }
+        "AllQueryArguments" => (.Some(.AllQueryArgs), "any query argument")
+        "Body" => (.Some(.Body { oversize: fallback_of(v, "OversizeHandling", .Continue, here)?, limit }), "body")
+        "JsonBody" => {
+            let paths: Option<Vec<str>> = .None
+            if v.get_view("MatchPattern") is .Some(p) {
+                if p.get_view("IncludedPaths") is .Some(_) { paths = .Some(strings_of(p, "IncludedPaths", here)?) }
+            }
+            (.Some(.JsonBody {
+                oversize: fallback_of(v, "OversizeHandling", .Continue, here)?
+                limit
+                paths
+                part: part_of(v, here)?
+                invalid: if text_of(v, "InvalidFallbackBehavior", here)? is .Some(_) { .Some(fallback_of(v, "InvalidFallbackBehavior", .Continue, here)?) } else { .None }
+            }), "JSON body")
+        }
+        "Headers" => (.Some(.Headers {
+            pick: pick_of(v, "IncludedHeaders", "ExcludedHeaders", here)?
+            part: part_of(v, here)?
+            oversize: fallback_of(v, "OversizeHandling", .Continue, here)?
+        }), "headers")
+        "Cookies" => (.Some(.Cookies {
+            pick: pick_of(v, "IncludedCookies", "ExcludedCookies", here)?
+            part: part_of(v, here)?
+            oversize: fallback_of(v, "OversizeHandling", .Continue, here)?
+        }), "cookies")
+        "HeaderOrder" => (.Some(.HeaderOrder { oversize: fallback_of(v, "OversizeHandling", .Continue, here)? }), "header order")
+        "JA3Fingerprint" => (.Some(.Ja3), "JA3 fingerprint")
+        "JA4Fingerprint" => (.Some(.Ja4), "JA4 fingerprint")
+        _ => (.None, keys[0].clone())
+    }
+    let (field, shown) = move picked
+    let steps: Vec<(u64, str)> = []
+    if s.get_view("TextTransformations") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { continue }
+            let there = "$at.TextTransformations[$i]"
+            steps.push((number_of(x, "Priority", there)? ?? i, text_of(x, "Type", there)? ?? "NONE"))
+        }
+    }
+    steps.sort_by { (x: (u64, str), y: (u64, str)) -> Ordering => x.0.cmp(y.0) }
+    let transforms: Vec<Transform> = []
+    let names: Vec<str> = []
+    let known = true
+    for step in steps {
+        if step.1 == "NONE" { continue }
+        names.push(step.1.clone())
+        if Transform.named(step.1) is .Some(t) { transforms.push(t) } else { known = false }
+    }
+    let text = if names.is_empty() { shown } else { "$shown [${std.text.join(names, " → ")}]" }
+    match move field {
+        .Some(x) if known => (.Some(Look { field: x, transforms, key: "${f.encode()} ${std.text.join(names, " ")}" }), text)
+        _ => (.None, text)
+    }
+}

@@ -1,0 +1,53 @@
+namespace waf
+
+/// An address as 128 bits; IPv4 lives in the low 32 bits of `lo` and never equals an IPv6 address.
+@derive(Copy, Eq, Show)
+pub struct Ip { pub v6: bool, pub hi: u64, pub lo: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct Cidr { pub base: Ip, pub bits: u64 }
+
+pub fn Ip.parse(text: str) -> Option<Ip> {
+    let parsed = try std.sys.IpAddr.parse(text)
+    match parsed {
+        .Ok(addr) => match addr {
+            .V4(a) => .Some(Ip { v6: false, hi: 0, lo: a.bits().to_u64() })
+            .V6(a) => {
+                let o = a.octets()
+                let hi: u64 = 0
+                let lo: u64 = 0
+                for i in 0..8u64 {
+                    hi = (hi << 8u64) | o[i].to_u64()
+                    lo = (lo << 8u64) | o[i + 8].to_u64()
+                }
+                .Some(Ip { v6: true, hi, lo })
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+/// A CIDR block, or a bare address read as a single-host block.
+pub fn Cidr.parse(text: str) -> Option<Cidr> {
+    let slash = std.text.find(text, "/") catch { NotFound { .. } => text.len() }
+    let .Some(base) = Ip.parse(text[0..slash]) else { return .None }
+    let width: u64 = if base.v6 { 128 } else { 32 }
+    if slash == text.len() { return .Some(Cidr { base, bits: width }) }
+    let size: Option<u64> = try std.num.parse_u64(text[slash + 1..text.len()])
+    match size {
+        .Some(bits) => if bits <= width { .Some(Cidr { base, bits }) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn high_mask(bits: u64) -> u64 {
+    if bits == 0 { 0 } else { std.u64.MAX << (64 - bits) }
+}
+
+pub fn Cidr.contains(c: Cidr, ip: Ip) -> bool {
+    if c.base.v6 != ip.v6 { return false }
+    if !c.base.v6 { return ((c.base.lo ^ ip.lo) & high_mask(c.bits + 32)) == 0 }
+    let hi = high_mask(std.num.min(c.bits, 64))
+    let lo = if c.bits > 64 { high_mask(c.bits - 64) } else { 0 }
+    ((c.base.hi ^ ip.hi) & hi) == 0 && ((c.base.lo ^ ip.lo) & lo) == 0
+}

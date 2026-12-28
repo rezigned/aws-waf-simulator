@@ -1,0 +1,219 @@
+namespace waf.laws
+
+// Model check: the evaluator's answer under uncertainty, for every small rule chain.
+
+/// `Unknown` is a detector the simulator cannot run; `Tagged` matches when an earlier rule left the label.
+@derive(Copy, Eq, Hash, Show)
+enum When { Yes, No, Unknown, Tagged }
+
+/// `Tag` counts and labels; `BlockTag` blocks and labels.
+@derive(Copy, Eq, Hash, Show)
+enum Then { Allow, Block, Tag, BlockTag }
+
+@derive(Copy, Eq, Hash, Show)
+struct Step { when: When, then: Then }
+
+/// Where the first two rules live: beside the third, or in a rule group.
+@derive(Copy, Eq, Hash, Show)
+enum Shape { Flat, InGroup, InCountedGroup, InMaybeGroup }
+
+@derive(Eq, Hash)
+struct Chain { shape: Shape, steps: Vec<Step> }
+
+struct Chains { longest: u64 }
+
+fn statement(w: When) -> str {
+    let look = "'FieldToMatch':{'UriPath':{}},'TextTransformations':[{'Priority':0,'Type':'NONE'}]"
+    match w {
+        .Yes => "{'ByteMatchStatement':{'SearchString':'/','PositionalConstraint':'EXACTLY',$look}}"
+        .No => "{'ByteMatchStatement':{'SearchString':'-','PositionalConstraint':'EXACTLY',$look}}"
+        .Unknown => "{'SqliMatchStatement':{$look}}"
+        .Tagged => "{'OrStatement':{'Statements':[{'LabelMatchStatement':{'Scope':'LABEL','Key':'awswaf:1:webacl:main:t'}},{'LabelMatchStatement':{'Scope':'LABEL','Key':'awswaf:1:rulegroup:team:t'}}]}}"
+    }
+}
+
+fn rule_json(i: u64, s: Step) -> str {
+    let action = match s.then { .Allow => "Allow", .Block | .BlockTag => "Block", .Tag => "Count" }
+    let tag = if s.then is .Tag | .BlockTag { "'RuleLabels':[{'Name':'t'}]," } else { "" }
+    "{'Name':'r$i','Priority':$i,'Action':{'$action':{}},$tag'Statement':${statement(s.when)}}"
+}
+
+fn document(c: Chain) -> str {
+    let top: Vec<str> = []
+    let inner: Vec<str> = []
+    for i in 0..c.steps.len() {
+        if i < 2 && c.shape != .Flat { inner.push(rule_json(i, c.steps[i])) } else { top.push(rule_json(i, c.steps[i])) }
+    }
+    if c.shape != .Flat {
+        let over = if c.shape is .InCountedGroup { "Count" } else { "None" }
+        top.push("{'Name':'g','Priority':0,'OverrideAction':{'$over':{}},'Statement':{'RuleGroupReferenceStatement':{'ARN':'arn:aws:wafv2:us-east-1:1:regional/rulegroup/team/x'}}}")
+    }
+    "{'WebACL':{'Name':'main','LabelNamespace':'awswaf:1:webacl:main:','DefaultAction':{'Allow':{}},'Rules':[${std.text.join(top, ",")}]},'RuleGroups':[{'Name':'team','Rules':[${std.text.join(inner, ",")}]}]}".replace("'", "\"")
+}
+
+fn path_of(c: Chain, i: u64) -> str { if i < 2 && c.shape != .Flat { "g/r$i" } else { "r$i" } }
+
+/// A request in `world`: bit `i` decides unknown rule `i`, and bit 3 whether the group is entered.
+fn request(c: Chain, world: Option<u64>) -> waf.Request fails { waf.Invalid } {
+    let parts: Vec<str> = []
+    if world is .Some(w) {
+        for i in 0..c.steps.len() {
+            if c.steps[i].when is .Unknown { parts.push("\"${path_of(c, i)}\":\"${told(w, i)}\"") }
+        }
+        if c.shape is .InMaybeGroup { parts.push("\"g\":\"${told(w, 3)}\"") }
+    }
+    waf.Request.from_json(std.json.Value.parse("{\"assume\":{${std.text.join(parts, ",")}}}") ?? .Null)?
+}
+
+fn bit(w: u64, i: u64) -> bool { ((w >> i) & 1) == 1 }
+fn told(w: u64, i: u64) -> str { if bit(w, i) { "match" } else { "no_match" } }
+
+/// AWS semantics with every fact known, written without looking at the evaluator.
+fn reference(c: Chain, w: u64) -> waf.Action {
+    let tagged = false
+    let i: u64 = 0
+    while i < c.steps.len() {
+        let grouped = i < 2 && c.shape != .Flat
+        if grouped && c.shape is .InMaybeGroup && !bit(w, 3) {
+            i = 2
+            continue
+        }
+        let s = c.steps[i]
+        let hit = match s.when { .Yes => true, .No => false, .Unknown => bit(w, i), .Tagged => tagged }
+        i += 1
+        if !hit { continue }
+        if s.then is .Tag | .BlockTag { tagged = true }
+        if s.then is .Tag { continue }
+        if grouped && c.shape is .InCountedGroup {
+            i = 2
+            continue
+        }
+        return if s.then is .Allow { .Allow } else { .Block }
+    }
+    .Allow
+}
+
+/// The first law `c` breaks, if any.
+fn broken_law(c: Chain) -> Option<str> fails { waf.Invalid } {
+    // A scope-down the simulator cannot decide is modelled with the unknown detector.
+    let text = document(c)
+    if c.shape is .InMaybeGroup {
+        text = text.replace("rulegroup/team/x\"", "rulegroup/team/x\",\"ScopeDownStatement\":${statement(.Unknown).replace("'", "\"")}")
+    }
+    let doc = std.json.Value.parse(text) ?? .Null
+    let plan = waf.compile(doc, .Null, waf.Options {})?
+    let open = waf.evaluate(plan, request(c, .None)?)
+    for w in 0..16u64 {
+        let want = reference(c, w)
+        let known = waf.evaluate(plan, request(c, .Some(w))?)
+        if known.verdict != .Some(want) { return .Some("a fully known request gets the AWS verdict") }
+        if !open.outcomes.any({ o => o.action == want }) { return .Some("every real verdict is among the outcomes") }
+        if open.verdict is .Some(v) { if v != want { return .Some("a definite verdict holds in every world") } }
+    }
+    .None
+}
+
+impl verify.Model<Chain, Step> for Chains {
+    fn init(_m: Chains, mut out: Vec<Chain>) {
+        for shape in [Shape.Flat, Shape.InGroup, Shape.InCountedGroup, Shape.InMaybeGroup] {
+            out.push(Chain { shape, steps: [] })
+        }
+    }
+    fn actions(m: Chains, s: Chain, mut out: Vec<Step>) {
+        if s.steps.len() >= m.longest { return }
+        for when in [When.Yes, When.No, When.Unknown, When.Tagged] {
+            for then in [Then.Allow, Then.Block, Then.Tag, Then.BlockTag] { out.push(Step { when, then }) }
+        }
+    }
+    fn step(_m: Chains, s: Chain, a: Step) -> Option<Chain> {
+        let steps = s.steps.clone()
+        steps.push(a)
+        .Some(Chain { shape: s.shape, steps })
+    }
+    fn check(_m: Chains, s: Chain, mut broken: Vec<verify.FailureId>) {
+        let law = try broken_law(s)
+        match law {
+            .Ok(found) => if found is .Some(l) { broken.push(verify.FailureId.invariant("evaluate", .Custom(l))) }
+            .Err(e) => broken.push(verify.FailureId.invariant("compile", .Custom("${e.at}: ${e.why}")))
+        }
+    }
+}
+
+@tag("model")
+@timeout(ms: 240000)
+test "every chain of up to three rules is sound in every world" {
+    let space = verify.spec<Chains, Chain, Step>(Chains { longest: 3 }).explore(.{ name: "rule chains" })
+    assert space.states_len() == 4 * (1 + 16 + 256 + 4096)
+}
+
+// Property tests: the parsers and transformations on arbitrary input.
+
+test "CIDR containment agrees with comparing prefix bits" {
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let v6 = t.bool()
+        let width: u64 = if v6 { 128 } else { 32 }
+        let base = waf.Ip { v6, hi: if v6 { t.draw<u64>() } else { 0 }, lo: if v6 { t.draw<u64>() } else { t.draw<u32>().to_u64() } }
+        let bits = t.uint_span(0, width)
+        // Flip one bit so both sides of the boundary come up often.
+        let flip = t.pick(width)
+        let from_top = if v6 { flip } else { flip + 96 }
+        let ip = base
+        if from_top < 64 { ip.hi = ip.hi ^ (1u64 << (63 - from_top)) } else { ip.lo = ip.lo ^ (1u64 << (127 - from_top)) }
+        waf.Cidr { base, bits }.contains(ip) == (flip >= bits) && waf.Cidr { base, bits }.contains(base)
+    }
+}
+
+test "printed IPv4 addresses parse back" {
+    verify.property(seed: 12, trials: 200) { mut t =>
+        let n = t.draw<u32>()
+        let text = std.sys.Ipv4Addr.from_bits(n).text()
+        waf.Ip.parse(text) == .Some(waf.Ip { v6: false, hi: 0, lo: n.to_u64() })
+    }
+}
+
+fn named(name: str) -> waf.Transform { waf.Transform.named(name) ?? .None }
+
+test "percent-encoding round-trips through URL_DECODE" {
+    verify.property(seed: 13, trials: 200) { mut t =>
+        let raw = t.bytes(24)
+        let coded: Vec<u8> = []
+        for b in raw {
+            coded.push('%')
+            coded.push_hex(b.to_u64(), 2, .Lower)
+        }
+        named("URL_DECODE").apply(coded) == raw && named("URL_DECODE_UNI").apply(coded) == raw
+    }
+}
+
+test "normalizing transformations are idempotent" {
+    verify.property(seed: 14, trials: 600) { mut t =>
+        // Few distinct bytes, so separators, dots and comment marks collide.
+        let raw: Vec<u8> = t.vec(16, { mut u => "/.*\\a \" ("[u.pick(9)..].byte(0) })
+        let ok = true
+        for name in ["LOWERCASE", "COMPRESS_WHITE_SPACE", "REMOVE_NULLS", "REPLACE_NULLS", "NORMALIZE_PATH", "NORMALIZE_PATH_WIN"] {
+            let once = named(name).apply(raw)
+            if named(name).apply(once) != once { ok = false }
+        }
+        ok
+    }
+}
+
+test "no transformation traps on arbitrary bytes" {
+    verify.property(seed: 15, trials: 400) { mut t =>
+        let raw = if t.bool() { t.bytes(24) } else { std.bytes.of_str(t.ascii(24)) }
+        for name in ["URL_DECODE_UNI", "HTML_ENTITY_DECODE", "CMD_LINE", "BASE64_DECODE", "BASE64_DECODE_EXT", "HEX_DECODE", "SQL_HEX_DECODE", "MD5", "REPLACE_COMMENTS", "NORMALIZE_PATH_WIN", "ESCAPE_SEQ_DECODE", "CSS_DECODE"] {
+            let _ = named(name).apply(raw)
+        }
+        true
+    }
+}
+
+test "truth values obey De Morgan" {
+    let all = [waf.Truth.Match, waf.Truth.NoMatch, waf.Truth.Unknown]
+    for a in all {
+        for b in all {
+            assert a.both(b).negate() == a.negate().either(b.negate())
+            assert a.both(b) == b.both(a)
+        }
+    }
+}

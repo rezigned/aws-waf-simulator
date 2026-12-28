@@ -1,0 +1,32 @@
+namespace waf
+
+/// Outcome of a statement. `Unknown` means the simulator lacks the data AWS would use (managed rule
+/// contents, geo-IP, request rates), so it never guesses.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Truth { Match, NoMatch, Unknown }
+
+pub fn Truth.of(hit: bool) -> Truth { if hit { .Match } else { .NoMatch } }
+
+pub fn Truth.both(a: Truth, b: Truth) -> Truth {
+    if a is .NoMatch || b is .NoMatch { return .NoMatch }
+    if a is .Match && b is .Match { return .Match }
+    .Unknown
+}
+
+pub fn Truth.either(a: Truth, b: Truth) -> Truth {
+    if a is .Match || b is .Match { return .Match }
+    if a is .NoMatch && b is .NoMatch { return .NoMatch }
+    .Unknown
+}
+
+pub fn Truth.negate(a: Truth) -> Truth {
+    match a {
+        .Match => .NoMatch
+        .NoMatch => .Match
+        .Unknown => .Unknown
+    }
+}
+
+/// A document the simulator cannot read: `at` is the JSON path, `why` is for people.
+@derive(Eq, Show, std.Json)
+pub struct Invalid { pub at: str, pub why: str }

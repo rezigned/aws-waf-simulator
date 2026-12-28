@@ -1,0 +1,6 @@
+Package {
+    name: "waf_wasm"
+    caps: []
+    ffi: Ffi { symbols: ["waf_respond"] }
+    deps: [Dep { name: "waf" }]
+}

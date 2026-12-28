@@ -1,0 +1,498 @@
+namespace waf.tests
+
+/// Fixtures write `'` for `"`.
+fn json(text: str) -> std.json.Value { std.json.Value.parse(text.replace("'", "\"")) ?? std.json.Value.Null }
+
+fn plan(acl: str, shared: str) -> waf.Plan fails { waf.Invalid } {
+    waf.compile(json(acl), json(shared), waf.Options {})?
+}
+
+fn run(acl: str, shared: str, request: str) -> waf.Report fails { waf.Invalid } {
+    waf.evaluate(plan(acl, shared)?, waf.Request.from_json(json(request))?)
+}
+
+/// A rule whose statement is `statement` and whose action is `action`.
+fn rule(name: str, priority: u64, action: str, statement: str) -> str {
+    "{'Name':'$name','Priority':$priority,'Action':{'$action':{}},'Statement':$statement}"
+}
+
+fn acl(default: str, rules: Vec<str>) -> str {
+    "{'Name':'main','ARN':'arn:aws:wafv2:us-east-1:111122223333:regional/webacl/main/id','DefaultAction':{'$default':{}},'Rules':[${std.text.join(rules, ",")}]}"
+}
+
+fn path_has(needle: str) -> str { bytes("{'UriPath':{}}", "CONTAINS", needle, "NONE") }
+
+fn bytes(field: str, how: str, needle: str, transform: str) -> str {
+    "{'ByteMatchStatement':{'SearchString':'$needle','FieldToMatch':$field,'TextTransformations':[{'Priority':0,'Type':'$transform'}],'PositionalConstraint':'$how'}}"
+}
+
+fn verdict(statement: str, request: str) -> waf.Truth fails { waf.Invalid } {
+    let report = run(acl("Allow", [rule("r", 0, "Block", statement)]), "null", request)?
+    report.nodes[0].result ?? .Unknown
+}
+
+test "rules run in priority order and the first terminating match wins" {
+    let doc = acl("Allow", [
+        rule("block", 5, "Block", path_has("admin")),
+        rule("allow", 1, "Allow", path_has("admin")),
+        rule("count", 0, "Count", path_has("admin")),
+    ])
+    let report = run(doc, "null", "{'uri':'/admin'}")?
+    assert report.verdict == .Some(.Allow)
+    assert report.summary == "Allowed by rule \"allow\"."
+    assert report.rules[0].state == waf.State.Skipped
+    assert report.rules[1].state == waf.State.Terminated
+    assert report.rules[2].state == waf.State.Matched
+}
+
+test "nothing matching falls through to the default action" {
+    let report = run(acl("Block", [rule("a", 0, "Allow", path_has("admin"))]), "null", "{'uri':'/'}")?
+    assert report.verdict == .Some(.Block)
+    assert report.outcomes[0].rule is .None
+}
+
+test "a CAPTCHA stops requests without a token and only counts those with one" {
+    let doc = acl("Allow", [rule("c", 0, "Captcha", path_has("login"))])
+    assert run(doc, "null", "{'uri':'/login'}")?.verdict == .Some(.Captcha)
+    assert run(doc, "null", "{'uri':'/login','captcha_token':true}")?.verdict == .Some(.Allow)
+}
+
+test "IP sets match made-up IPv4 and IPv6 addresses" {
+    let set = "{'IPSetReferenceStatement':{'ARN':'arn:aws:wafv2:us-east-1:1:regional/ipset/bad/x'}}"
+    let shared = "{'IPSets':[{'Name':'bad','Addresses':['203.0.113.0/24','2001:db8::/33']}]}"
+    let doc = acl("Allow", [rule("ips", 0, "Block", set)])
+    assert run(doc, shared, "{'ip':'203.0.113.255'}")?.verdict == .Some(.Block)
+    assert run(doc, shared, "{'ip':'203.0.114.0'}")?.verdict == .Some(.Allow)
+    assert run(doc, shared, "{'ip':'2001:db8:7fff::1'}")?.verdict == .Some(.Block)
+    assert run(doc, shared, "{'ip':'2001:db8:8000::1'}")?.verdict == .Some(.Allow)
+    assert run(doc, "null", "{'ip':'203.0.113.9'}")?.verdict is .None
+    let refused = try waf.Request.from_json(json("{'ip':'300.1.1.1'}"))
+    assert refused is .Err(_)
+}
+
+test "a missing forwarded header never matches but an invalid one takes the fallback" {
+    let geo = "{'GeoMatchStatement':{'CountryCodes':['US'],'ForwardedIPConfig':{'HeaderName':'X-Forwarded-For','FallbackBehavior':'MATCH'}}}"
+    assert verdict(geo, "{'country':'US'}")? == .NoMatch
+    assert verdict("{'NotStatement':{'Statement':$geo}}", "{'country':'US'}")? == .Match
+    assert verdict(geo, "{'headers':{'x-forwarded-for':'nonsense'}}")? == .Match
+    let facts = "'ip_facts':[{'cidr':'9.9.9.0/24','country':'us'}]"
+    assert verdict(geo, "{'headers':{'x-forwarded-for':'9.9.9.9, bad'},$facts}")? == .Match
+    assert verdict(geo, "{'headers':{'x-forwarded-for':'8.8.8.8'},$facts}")? == .Unknown
+}
+
+test "geo statements label the request even when they do not match" {
+    let doc = acl("Allow", [
+        rule("geo", 0, "Block", "{'GeoMatchStatement':{'CountryCodes':['KP']}}"),
+        rule("th", 1, "Block", "{'LabelMatchStatement':{'Scope':'LABEL','Key':'awswaf:clientip:geo:country:TH'}}"),
+    ])
+    assert run(doc, "null", "{'country':'TH'}")?.summary == "Blocked by rule \"th\"."
+    assert run(doc, "null", "{'country':'DE'}")?.verdict == .Some(.Allow)
+    assert run(doc, "null", "{}")?.verdict is .None
+}
+
+fn labelled(key: str, scope: str) -> str {
+    let tag = "{'Name':'tag','Priority':0,'Action':{'Count':{}},'RuleLabels':[{'Name':'ns:header:utf8'}],'Statement':${path_has("a")}}"
+    acl("Allow", [tag, rule("use", 1, "Block", "{'LabelMatchStatement':{'Scope':'$scope','Key':'$key'}}")])
+}
+
+test "local label keys may omit leading namespaces, full keys must be exact" {
+    let hit = "{'uri':'/a'}"
+    for key in ["ns:header:utf8", "header:utf8", "awswaf:111122223333:webacl:main:ns:header:utf8"] {
+        assert run(labelled(key, "LABEL"), "null", hit)?.verdict == .Some(.Block)
+    }
+    for key in ["eader:utf8", "header", "awswaf:111122223333:webacl:other:ns:header:utf8"] {
+        assert run(labelled(key, "LABEL"), "null", hit)?.verdict == .Some(.Allow)
+    }
+    assert run(labelled("ns:", "NAMESPACE"), "null", hit)?.verdict == .Some(.Block)
+    assert run(labelled("n:", "NAMESPACE"), "null", hit)?.verdict == .Some(.Allow)
+    assert run(labelled("ns:header:utf8", "LABEL"), "null", "{'uri':'/b'}")?.verdict == .Some(.Allow)
+}
+
+fn grouped(override: str, extra: str) -> str {
+    let g = "{'Name':'g','Priority':0,'OverrideAction':{'$override':{}},'Statement':{'RuleGroupReferenceStatement':{'ARN':'arn:aws:wafv2:us-east-1:1:regional/rulegroup/team/x'$extra}}}"
+    let later = rule("later", 1, "Block", "{'LabelMatchStatement':{'Scope':'LABEL','Key':'awswaf:1:rulegroup:team:seen'}}")
+    acl("Allow", [g, later])
+}
+
+fn team() -> str {
+    let first = "{'Name':'first','Priority':0,'Action':{'Allow':{}},'RuleLabels':[{'Name':'seen'}],'Statement':${path_has("x")}}"
+    "{'RuleGroups':[{'Name':'team','Rules':[$first,${rule("second", 1, "Challenge", path_has("x"))}]}]}"
+}
+
+test "rule group results, count overrides and rule action overrides" {
+    let hit = "{'uri':'/x'}"
+    let plain = run(grouped("None", ""), team(), hit)?
+    assert plain.summary == "Allowed by rule \"g/first\"."
+    // The group stops at its first terminating rule, but only counts, so its label reaches the next rule.
+    let counted = run(grouped("Count", ""), team(), hit)?
+    assert counted.summary == "Blocked by rule \"later\"."
+    assert counted.rules[2].state == waf.State.Skipped
+    let softened = ",'RuleActionOverrides':[{'Name':'first','ActionToUse':{'Count':{}}}]"
+    assert run(grouped("None", softened), team(), hit)?.summary == "Stopped by a challenge by rule \"g/second\"."
+    assert run(grouped("None", ",'ExcludedRules':[{'Name':'first'}]"), team(), hit)?.verdict == .Some(.Challenge)
+}
+
+test "unresolved managed groups make the verdict depend on them until assumed" {
+    let g = "{'Name':'crs','Priority':0,'OverrideAction':{'None':{}},'Statement':{'ManagedRuleGroupStatement':{'VendorName':'AWS','Name':'AWSManagedRulesCommonRuleSet'}}}"
+    let doc = acl("Allow", [g])
+    let open = run(doc, "null", "{}")?
+    assert open.verdict is .None
+    assert open.summary == "Depends on rule \"crs\". Otherwise allowed by the default action."
+    assert run(doc, "null", "{'assume':{'crs':'match'}}")?.verdict == .Some(.Block)
+    assert run(doc, "null", "{'assume':{'crs':'no_match'}}")?.verdict == .Some(.Allow)
+}
+
+fn counted_group(scope: str) -> str {
+    "{'Name':'crs','Priority':0,'OverrideAction':{'Count':{}},'Statement':{'ManagedRuleGroupStatement':{'VendorName':'AWS','Name':'AWSManagedRulesCommonRuleSet'$scope}}}"
+}
+
+test "assuming a managed group's result leaves its labels unknown" {
+    let reads = rule("reads", 1, "Block", "{'LabelMatchStatement':{'Scope':'LABEL','Key':'awswaf:managed:aws:core-rule-set:NoUserAgent_Header'}}")
+    let open = acl("Allow", [counted_group(""), reads.clone()])
+    for assumed in ["{}", "{'assume':{'crs':'match'}}", "{'assume':{'crs':'no_match'}}"] {
+        assert run(open, "null", assumed)?.verdict is .None
+    }
+    // A group whose scope-down statement did not match never ran, so it added no labels.
+    let scoped = acl("Allow", [counted_group(",'ScopeDownStatement':${path_has("admin")}"), reads])
+    assert run(scoped, "null", "{'uri':'/','assume':{'crs':'no_match'}}")?.verdict == .Some(.Allow)
+    assert run(scoped, "null", "{'uri':'/admin','assume':{'crs':'no_match'}}")?.verdict is .None
+}
+
+test "rate rules need more than the limit" {
+    let rate = "{'RateBasedStatement':{'Limit':'100','AggregateKeyType':'IP','ScopeDownStatement':${path_has("login")}}}"
+    assert verdict(rate, "{'uri':'/login','rate':100}")? == .NoMatch
+    assert verdict(rate, "{'uri':'/login','rate':101}")? == .Match
+    assert verdict(rate, "{'uri':'/','rate':101}")? == .NoMatch
+    assert verdict(rate, "{'uri':'/login'}")? == .Unknown
+}
+
+priv fn limited(window: u64) -> str {
+    "{'RateBasedStatement':{'Limit':100,'EvaluationWindowSec':$window,'AggregateKeyType':'IP'}}"
+}
+
+test "a request rate is converted to each rule's window" {
+    // 300 every 5 minutes is 60 a minute, 120 every two and 600 every ten.
+    assert verdict(limited(60), "{'rate':300,'rate_seconds':300}")? == .NoMatch
+    assert verdict(limited(120), "{'rate':300,'rate_seconds':300}")? == .Match
+    assert verdict(limited(600), "{'rate':50,'rate_seconds':300}")? == .NoMatch
+    assert verdict(limited(600), "{'rate':51,'rate_seconds':300}")? == .Match
+    assert verdict(limited(300), "{'rate':21,'rate_seconds':60}")? == .Match
+    assert verdict(limited(600), "{'rate':1000000000000,'rate_seconds':1}")? == .Match
+}
+
+test "request components" {
+    let arg = "{'SingleQueryArgument':{'Name':'Id'}}"
+    assert verdict(bytes(arg, "EXACTLY", "a b", "URL_DECODE"), "{'uri':'/?id=a%20b#f'}")? == .Match
+    let header = "{'SingleHeader':{'Name':'user-agent'}}"
+    assert verdict(bytes(header, "CONTAINS_WORD", "bot", "LOWERCASE"), "{'headers':{'User-Agent':'My-BOT/1'}}")? == .Match
+    assert verdict(bytes(header, "CONTAINS_WORD", "bot", "LOWERCASE"), "{'headers':{'User-Agent':'robots'}}")? == .NoMatch
+    let cookie = "{'Cookies':{'MatchPattern':{'IncludedCookies':['sid']},'MatchScope':'VALUE','OversizeHandling':'CONTINUE'}}"
+    assert verdict(bytes(cookie, "EXACTLY", "7", "NONE"), "{'headers':{'cookie':'x=1; sid=7'}}")? == .Match
+    assert verdict(bytes(cookie, "EXACTLY", "1", "NONE"), "{'headers':{'cookie':'x=1; sid=7'}}")? == .NoMatch
+    let body = "{'JsonBody':{'MatchPattern':{'IncludedPaths':['/users/*/name']},'MatchScope':'VALUE','InvalidFallbackBehavior':'MATCH'}}"
+    assert verdict(bytes(body, "EXACTLY", "eve", "NONE"), r#"{"body":"{\"users\":[{\"name\":\"eve\"}]}"}"#)? == .Match
+    assert verdict(bytes(body, "EXACTLY", "eve", "NONE"), r#"{"body":"{\"boss\":{\"name\":\"eve\"}}"}"#)? == .NoMatch
+    assert verdict(bytes(body, "EXACTLY", "eve", "NONE"), "{'body':'{'}")? == .Match
+}
+
+test "an oversize body follows its handling" {
+    let big = "a".repeat(16385)
+    for c in [("CONTINUE", waf.Truth.NoMatch), ("MATCH", waf.Truth.Match), ("NO_MATCH", waf.Truth.NoMatch)] {
+        let field = "{'Body':{'OversizeHandling':'${c.0}'}}"
+        assert verdict(bytes(field, "CONTAINS", "zzz", "NONE"), "{'body':'$big'}")? == c.1
+    }
+}
+
+test "header order is inspected up to the size limit" {
+    let long = ""
+    for _ in 0..5000u64 { long.push("x") }
+    let sent = "{'headers':{'x-a':'$long','x-b':'$long','x-last':'1'}}"
+    for c in [("CONTINUE", "x-a", waf.Truth.Match), ("CONTINUE", "x-last", waf.Truth.NoMatch), ("MATCH", "zzz", waf.Truth.Match), ("NO_MATCH", "x-a", waf.Truth.NoMatch)] {
+        assert verdict(bytes("{'HeaderOrder':{'OversizeHandling':'${c.0}'}}", "CONTAINS", c.1, "NONE"), sent)? == c.2
+    }
+    let short = "{'headers':{'x-a':'1','x-last':'1'}}"
+    assert verdict(bytes("{'HeaderOrder':{'OversizeHandling':'CONTINUE'}}", "EXACTLY", "x-a:x-last", "NONE"), short)? == .Match
+}
+
+test "regex rules, and unsupported patterns stay unknown" {
+    let re = "{'RegexMatchStatement':{'RegexString':'^/v[0-9]+/','FieldToMatch':{'UriPath':{}},'TextTransformations':[]}}"
+    assert verdict(re, "{'uri':'/v12/x'}")? == .Match
+    assert verdict(re, "{'uri':'/vx/'}")? == .NoMatch
+    let back = r#"{"RegexMatchStatement":{"RegexString":"(a)\\1","FieldToMatch":{"UriPath":{}},"TextTransformations":[]}}"#
+    assert verdict(back, "{'uri':'/aa'}")? == .Unknown
+}
+
+test "search strings from get-web-acl are base64, console ones are plain" {
+    let coded = "{'WebACL':${acl("Allow", [rule("a", 0, "Block", path_has("L2FkbWlu"))])}}"
+    assert plan(coded, "null")?.outline.search_strings == "base64"
+    assert run(coded, "null", "{'uri':'/admin'}")?.verdict == .Some(.Block)
+    let mixed = acl("Allow", [rule("a", 0, "Block", path_has("L2FkbWlu")), rule("b", 1, "Block", path_has("/admin"))])
+    assert plan(mixed, "null")?.outline.search_strings == "plain"
+}
+
+test "the web ACL and shared rule groups may encode search strings differently" {
+    let g = "{'Name':'g','Priority':0,'OverrideAction':{'None':{}},'Statement':{'RuleGroupReferenceStatement':{'ARN':'arn:aws:wafv2:us-east-1:1:regional/rulegroup/team/x'}}}"
+    let doc = acl("Allow", [g, rule("coded", 1, "Block", path_has("L2FkbWlu"))])
+    assert run(doc, team(), "{'uri':'/admin'}")?.summary == "Blocked by rule \"coded\"."
+    assert run(doc, team(), "{'uri':'/x'}")?.summary == "Allowed by rule \"g/first\"."
+}
+
+test "accepted document shapes" {
+    let one = rule("a", 0, "Block", path_has("admin"))
+    let template = "{'Resources':{'Acl':{'Type':'AWS::WAFv2::WebACL','Properties':${acl("Allow", [one.clone()])}}}}"
+    for doc in [one.clone(), "[$one]", acl("Allow", [one.clone()]), template] {
+        assert run(doc, "null", "{'uri':'/admin'}")?.verdict == .Some(.Block)
+    }
+}
+
+test "errors name the JSON path" {
+    let r = try plan(acl("Allow", ["{'Name':'a','Priority':0,'Action':{'Block':{}},'Statement':{'NotStatement':{}}}"]), "null")
+    if r is .Err(e) { assert e.at == "Rules[0].Statement.NotStatement" } else { assert false }
+    let same = try plan(acl("Allow", [rule("a", 0, "Block", path_has("x")), rule("a", 1, "Block", path_has("x"))]), "null")
+    assert same is .Err(_)
+}
+
+fn applied(name: str, text: str) -> str {
+    let .Some(t) = waf.Transform.named(name) else { return "unknown" }
+    std.text.from_utf8_lossy(t.apply(std.bytes.of_str(text)))
+}
+
+test "text transformations" {
+    for c in [
+        ("LOWERCASE", "AbC", "abc"),
+        ("URL_DECODE", "a%2Fb+%zz", "a/b %zz"),
+        ("URL_DECODE_UNI", "%u0041%uff1c", "A<"),
+        ("HTML_ENTITY_DECODE", "&lt;b&#62;&#x41;&nope;", "<b>A&nope;"),
+        ("COMPRESS_WHITE_SPACE", "a \t\n b", "a b"),
+        ("CMD_LINE", "C^md  /c \"DIR\"", "cmd/c dir"),
+        ("BASE64_DECODE", "aGk=", "hi"),
+        ("HEX_DECODE", "6869", "hi"),
+        ("SQL_HEX_DECODE", "x=0x6869;", "x=hi;"),
+        ("REPLACE_COMMENTS", "a/* b */c/*", "a c "),
+        ("NORMALIZE_PATH", "/a/./b//../c", "/a/c"),
+        ("NORMALIZE_PATH", "/../../etc/", "/etc/"),
+        ("NORMALIZE_PATH_WIN", "\\a\\..\\b", "/b"),
+        ("JS_DECODE", "\\x41\\u0042\\n", "AB\n"),
+        ("CSS_DECODE", "j\\61 va", "java"),
+        ("JS_DECODE", "\\q", "q"),
+        ("ESCAPE_SEQ_DECODE", "\\x41\\n\\101\\?", "A\nA?"),
+        ("ESCAPE_SEQ_DECODE", "\\q\\u0042\\xzz", "\\q\\u0042\\xzz"),
+    ] {
+        assert applied(c.0, c.1) == c.2
+    }
+}
+
+test "diff pairs rules by name" {
+    let a = acl("Allow", [rule("keep", 0, "Block", path_has("x")), rule("gone", 1, "Block", path_has("y"))])
+    let b = acl("Block", [rule("new", 0, "Count", path_has("z")), rule("keep", 3, "Count", path_has("x"))])
+    let changes = waf.diff(json(a), json(b))?
+    assert changes.len() == 4
+    assert changes[0].rule == ""
+    assert changes[0].fields == [waf.FieldChange { path: "DefaultAction", before: .Some("Allow"), after: .Some("Block") }]
+    assert changes[1].rule == "new" && changes[1].kind == waf.ChangeKind.Added
+    assert changes[2].rule == "keep" && changes[2].kind == waf.ChangeKind.Changed
+    assert changes[2].fields[0] == waf.FieldChange { path: "Priority", before: .Some("0"), after: .Some("3") }
+    assert changes[3].rule == "gone" && changes[3].kind == waf.ChangeKind.Removed
+    assert waf.diff(json(a), json(a))?.is_empty()
+}
+
+fn managed(overrides: str) -> str {
+    acl("Allow", ["{'Name':'common','Priority':1,'OverrideAction':{'None':{}},'Statement':{'ManagedRuleGroupStatement':{'VendorName':'AWS','Name':'AWSManagedRulesCommonRuleSet','RuleActionOverrides':[$overrides]}}}"])
+}
+
+test "diff pairs named items inside a rule by name" {
+    let size = "{'Name':'Size','ActionToUse':{'Count':{}}}"
+    let meta = "{'Name':'Meta','ActionToUse':{'Count':{}}}"
+    let at = "Statement.ManagedRuleGroupStatement.RuleActionOverrides"
+    let grown = waf.diff(json(managed("$size,$meta")), json(managed("{'ActionToUse':{'Count':{}},'Name':'Agent'},$meta,$size")))?
+    assert grown.len() == 1 && grown[0].fields.len() == 1
+    assert grown[0].fields[0].path == "$at[Agent]" && grown[0].fields[0].before is .None
+    let shrunk = waf.diff(json(managed("$size,$meta")), json(managed(meta.replace("Count", "Block"))))?
+    assert shrunk[0].fields.len() == 2
+    assert shrunk[0].fields[0] == waf.FieldChange { path: "$at[Meta].ActionToUse", before: .Some("Count"), after: .Some("Block") }
+    assert shrunk[0].fields[1].path == "$at[Size]" && shrunk[0].fields[1].after is .None
+    // Without unique names, position is all there is to go by.
+    let twice = waf.diff(json(managed("$size,$size")), json(managed("$size,$meta")))?
+    assert twice[0].fields[0].path == "$at[1].Name"
+}
+
+fn with_sets(ips: str, regexes: str) -> str { "{'WebACL':${acl("Allow", [])},'IPSets':[$ips],'RegexPatternSets':[$regexes]}" }
+
+test "diff lists changed IP sets and regex sets" {
+    let office = "{'Name':'office','LockToken':'1','Addresses':['10.0.0.0/8','192.0.2.0/24']}"
+    let paths = "{'Name':'paths','RegularExpressionList':[{'RegexString':'^/a'}]}"
+    let old = with_sets(office, paths)
+    // The order of the addresses and the lock token mean nothing.
+    let same = with_sets("{'Name':'office','LockToken':'2','Addresses':['192.0.2.0/24','10.0.0.0/8']}", paths)
+    assert waf.diff(json(old), json(same))?.is_empty()
+
+    let new = with_sets("{'Name':'office','Addresses':['198.51.100.0/24','10.0.0.0/8','192.0.2.0/24']},{'Name':'extra','Addresses':[]}", "")
+    let changes = waf.diff(json(old), json(new))?
+    assert changes.len() == 3
+    assert changes[0].rule == "IP set office" && changes[0].kind == waf.ChangeKind.Changed
+    assert changes[0].fields == [waf.FieldChange { path: "Addresses", before: .None, after: .Some("\"198.51.100.0/24\"") }]
+    assert changes[1].rule == "IP set extra" && changes[1].kind == waf.ChangeKind.Added
+    assert changes[2].rule == "Regex set paths" && changes[2].kind == waf.ChangeKind.Removed
+
+    // A template's set without a name goes by its id.
+    let set = stack("", resource("Office", "IPSet", "'Addresses':['10.0.0.0/8']"))
+    let moved = waf.diff(json(set), json(set.replace("10.0.0.0/8", "10.0.0.0/9")))?
+    assert moved.len() == 1 && moved[0].rule == "IP set Office" && moved[0].fields.len() == 2
+}
+
+test "Monetize ends the evaluation, and an override can bring it into a managed group" {
+    let paid = rule("paid", 0, "Monetize", path_has("/")).replace("'Monetize':{}", "'Monetize':{'PriceMultiplier':'2'}")
+    let doc = acl("Allow", [paid, rule("later", 1, "Block", path_has("/"))])
+    let r = run(doc, "null", "{'captcha_token':true,'challenge_token':true}")?
+    assert r.summary == "Stopped for payment by rule \"paid\"."
+    assert plan(doc, "null")?.outline.findings.any { f => f.kind is .Unreachable && f.rule == 1 }
+    for c in [("", false), ("{'Name':'X','ActionToUse':{'Monetize':{}}}", true)] {
+        let open = run(managed(c.0), "null", "{}")?
+        assert open.outcomes.any({ o => o.action is .Monetize }) == c.1
+    }
+}
+
+test "a rule cannot match a label its own geo statement adds" {
+    let from = "{'GeoMatchStatement':{'CountryCodes':['NL']}}"
+    let tagged = "{'LabelMatchStatement':{'Scope':'LABEL','Key':'awswaf:clientip:geo:country:NL'}}"
+    let both = "{'AndStatement':{'Statements':[$from,$tagged]}}"
+    let request = "{'ip':'192.0.2.1','country':'NL'}"
+    assert run(acl("Allow", [rule("one", 0, "Block", both)]), "null", request)?.verdict == .Some(.Allow)
+    let split = acl("Allow", [rule("geo", 0, "Count", from), rule("two", 1, "Block", tagged)])
+    assert run(split, "null", request)?.verdict == .Some(.Block)
+}
+
+fn sent(body: str, needle: str, fallback: str) -> waf.Truth fails { waf.Invalid } {
+    let field = "{'JsonBody':{'MatchPattern':{'All':{}},'MatchScope':'ALL'$fallback}}"
+    let quoted = std.json.Value.Str { value: body.clone() }.encode()
+    let find = std.json.Value.Str { value: needle.clone() }.encode()
+    verdict(bytes(field, "EXACTLY", find[1..find.len() - 1].clone(), "NONE"), "{\"body\":$quoted}")?
+}
+
+test "a broken JSON body is inspected up to the error unless a fallback says otherwise" {
+    for c in [
+        // Before and after a syntax error.
+        (r#"{"a":"x","b":!,"c":"y"}"#, "x", waf.Truth.Match), (r#"{"a":"x","b":!,"c":"y"}"#, "y", .NoMatch)
+        // Cut off inside a value, a repeated key, and roots that hold no elements.
+        (r#"{"a":"x","b":"yy"#, "yy", .NoMatch), (r#"{"a":"x","a":"y"}"#, "y", .NoMatch)
+        (r#""x""#, "x", .NoMatch), ("", "x", .NoMatch)
+        // Whole bodies.
+        (r#" {"a":["x",{"b":"y\"z"}],"n":12 } "#, "y\"z", .Match), (r#"{"n":12}"#, "12", .Match), (r#"{"a":[],"b":{}}"#, "b", .Match)
+    ] {
+        assert sent(c.0, c.1, "")? == c.2
+    }
+    let broken = r#"{"a":"x",!"#
+    assert sent(broken, broken, ",'InvalidFallbackBehavior':'EVALUATE_AS_STRING'")? == .Match
+    assert sent(broken, "-", ",'InvalidFallbackBehavior':'MATCH'")? == .Match
+    assert sent(broken, "x", ",'InvalidFallbackBehavior':'NO_MATCH'")? == .NoMatch
+    assert sent("[".repeat(16000), "x", "")? == .NoMatch
+}
+
+fn template(parameters: str, rules: str) -> str {
+    "{'Parameters':{$parameters},'Resources':{'Site':{'Type':'AWS::WAFv2::WebACL','Properties':{'Name':{'Fn::Sub':'@{AWS::StackName}-acl'},'DefaultAction':{'Allow':{}},'Rules':[$rules]}}}}".replace("@", "$")
+}
+
+test "a template's own values are used, and what it leaves open is unknown" {
+    let limited = "{'Name':'rate','Priority':0,'Action':{'Block':{}},'Statement':{'RateBasedStatement':{'Limit':{'Ref':'Most'},'AggregateKeyType':'IP'}}}"
+    let fast = "{'rate':500}"
+    let stated = template("'Most':{'Type':'Number','Default':100}", limited)
+    let p = plan(stated, "null")?
+    assert p.outline.name == "Site"
+    assert p.outline.warnings == ["Used the template's defaults for Most. A deployment can change them."]
+    assert run(stated, "null", fast)?.verdict == .Some(.Block)
+    // No default, and one that only points at the value.
+    for open in ["'Most':{'Type':'Number'}", "'Most':{'Type':'AWS::SSM::Parameter::Value<String>','Default':'/waf/limit'}"] {
+        let r = run(template(open, limited), "null", fast)?
+        assert r.verdict is .None && r.outcomes.len() == 2
+    }
+}
+
+test "Fn::Sub and list parameters are filled in" {
+    let parameters = "'Env':{'Type':'String','Default':'dev'},'From':{'Type':'CommaDelimitedList','Default':'NL, DE'}"
+    let path = "{'Name':{'Fn::Sub':'@{Env}-admin'},'Priority':0,'Action':{'Block':{}},'Statement':{'ByteMatchStatement':{'SearchString':{'Fn::Sub':['/@{Env}/@{Page}@{!x}',{'Page':'admin'}]},'FieldToMatch':{'UriPath':{}},'PositionalConstraint':'EXACTLY','TextTransformations':[]}}}"
+    let geo = "{'Name':{'Ref':'AWS::StackName'},'Priority':1,'Action':{'Block':{}},'Statement':{'GeoMatchStatement':{'CountryCodes':{'Ref':'From'}}}}"
+    let doc = template(parameters, "$path,$geo".replace("@", "$"))
+    assert run(doc, "null", "{'uri':'/dev/admin@{x}'}".replace("@", "$"))?.summary == "Blocked by rule \"dev-admin\"."
+    assert run(doc, "null", "{'uri':'/','country':'DE'}")?.summary == "Blocked by rule \"AWS::StackName (2)\"."
+}
+
+/// A template with a web ACL holding `rules`, and `resources` beside it.
+fn stack(rules: str, resources: str) -> str {
+    template("", rules).replace("'Resources':{", "'Resources':{$resources,")
+}
+
+fn resource(id: str, kind: str, properties: str) -> str { "'$id':{'Type':'AWS::WAFv2::$kind','Properties':{$properties}}" }
+
+test "a template's own IP sets, regex sets and rule groups are used" {
+    let address = "{'IPSetReferenceStatement':{'ARN':{'Fn::GetAtt':['Bad','Arn']}}}"
+    // `Decoy` is named like the id of the set that is meant.
+    let sets = "${resource("Decoy", "IPSet", "'Name':'Bad','Addresses':['198.51.100.0/24']")},${resource("Bad", "IPSet", "'Name':'office','Tags':[{'Key':'k','Value':{'Ref':'AWS::StackName'}}],'Addresses':['203.0.113.0/24']")}"
+    let doc = stack(rule("ips", 0, "Block", address), sets)
+    assert run(doc, "null", "{'ip':'203.0.113.9'}")?.verdict == .Some(.Block)
+    assert run(doc, "null", "{'ip':'198.51.100.9'}")?.verdict == .Some(.Allow)
+    assert plan(doc, "null")?.outline.nodes[0].title == "IP set office"
+
+    let paths = "{'RegexPatternSetReferenceStatement':{'Arn':{'Fn::Sub':'@{Paths.Arn}'},'FieldToMatch':{'UriPath':{}},'TextTransformations':[]}}".replace("@", "$")
+    let regexes = stack(rule("re", 0, "Block", paths), resource("Paths", "RegexPatternSet", "'RegularExpressionList':['^/admin','^/x']"))
+    assert run(regexes, "null", "{'uri':'/admin'}")?.verdict == .Some(.Block)
+    assert run(regexes, "null", "{'uri':'/'}")?.verdict == .Some(.Allow)
+
+    let team = "{'Name':'g','Priority':0,'OverrideAction':{'None':{}},'Statement':{'RuleGroupReferenceStatement':{'Arn':{'Fn::GetAtt':'Team.Arn'}}}}"
+    let tagged = "{'Name':'tag','Priority':0,'Action':{'Count':{}},'RuleLabels':[{'Name':'t'}],'Statement':$address}"
+    let reads = rule("reads", 1, "Block", "{'LabelMatchStatement':{'Scope':'LABEL','Key':'awswaf:000000000000:rulegroup:team:t'}}")
+    let grouped = stack("$team,$reads", "${resource("Team", "RuleGroup", "'Name':'team','Capacity':10,'Rules':[$tagged]")},$sets")
+    assert run(grouped, "null", "{'ip':'203.0.113.9'}")?.summary == "Blocked by rule \"reads\"."
+    assert run(grouped, "null", "{'ip':'10.0.0.1'}")?.verdict == .Some(.Allow)
+    let changed = waf.diff(json(grouped), json(grouped.replace("'Count'", "'Block'")))?
+    assert changed.len() == 1 && changed[0].rule == plan(grouped, "null")?.outline.rules[1].path
+}
+
+fn with_groups(rules: Vec<str>, groups: str) -> str { "{'WebACL':${acl("Allow", rules)},'RuleGroups':[$groups]}" }
+
+fn uses(name: str, priority: u64) -> str {
+    "{'Name':'$name','Priority':$priority,'OverrideAction':{'None':{}},'Statement':{'RuleGroupReferenceStatement':{'ARN':'arn:aws:wafv2:us-east-1:1:regional/rulegroup/team/x'}}}"
+}
+
+test "changes inside a rule group are named after the rules that use it" {
+    let team = "{'Name':'team','Rules':[${rule("a", 0, "Block", path_has("x"))}]}"
+    let softer = team.replace("'Block'", "'Count'")
+    let changed = waf.diff(json(with_groups([uses("one", 0), uses("two", 1)], team)), json(with_groups([uses("one", 0), uses("two", 1)], softer)))?
+    assert [c.rule.clone() for c in changed] == ["one/a", "two/a"]
+    // Removed with the rule that used it, and changed while no rule uses it.
+    let removed = waf.diff(json(with_groups([uses("one", 0)], team)), json(with_groups([], "")))?
+    assert [c.rule.clone() for c in removed] == ["one", "one/a"]
+    let unused = waf.diff(json(with_groups([], team)), json(with_groups([], softer)))?
+    assert [c.rule.clone() for c in unused] == ["team/a"]
+}
+
+test "what a template's own resources leave open is unknown" {
+    let ips = rule("ips", 0, "Block", "{'IPSetReferenceStatement':{'ARN':{'Fn::GetAtt':['Set','Arn']}}}")
+    for addresses in ["{'Ref':'P'}", "['10.0.0.0/8',{'Ref':'P'}]"] {
+        assert run(stack(ips, resource("Set", "IPSet", "'Addresses':$addresses")), "null", "{}")?.verdict is .None
+    }
+    let re = rule("re", 0, "Block", "{'RegexPatternSetReferenceStatement':{'Arn':{'Fn::GetAtt':['Set','Arn']},'FieldToMatch':{'UriPath':{}},'TextTransformations':[]}}")
+    assert run(stack(re, resource("Set", "RegexPatternSet", "'RegularExpressionList':['^/x',{'Ref':'P'}]")), "null", "{}")?.verdict is .None
+    let group = "{'Name':'g','Priority':0,'OverrideAction':{'None':{}},'Statement':{'RuleGroupReferenceStatement':{'Arn':{'Fn::GetAtt':['Set','Arn']}}}}"
+    assert run(stack(group, resource("Set", "RuleGroup", "'Rules':{'Ref':'P'}")), "null", "{}")?.verdict is .None
+    // Not in this template at all.
+    assert run(template("", ips), "null", "{}")?.verdict is .None
+}
+
+test "a template with several web ACLs says which one is shown" {
+    let other = resource("Other", "WebACL", "'Name':'other','DefaultAction':{'Block':{}},'Rules':[]")
+    let p = plan(stack("", other), "null")?
+    assert p.outline.name == "other"
+    assert p.outline.warnings == ["This template has 2 web ACLs. Showing the first, \"Other\". To see another, remove the ones above it."]
+    assert plan(template("", ""), "null")?.outline.warnings.is_empty()
+}
+
+test "an open geo statement may still have labelled the request" {
+    let geo = "{'Name':'geo','Priority':0,'Action':{'Count':{}},'Statement':{'GeoMatchStatement':{'CountryCodes':{'Ref':'From'}}}}"
+    let later = rule("later", 1, "Block", "{'LabelMatchStatement':{'Scope':'LABEL','Key':'awswaf:clientip:geo:country:NL'}}")
+    assert run(template("", "$geo,$later"), "null", "{'country':'NL'}")?.verdict is .None
+}
+
+test "a setting that cannot be left open says so" {
+    let r = try plan(template("", "{'Name':'a','Priority':{'Ref':'P'},'Action':{'Block':{}},'Statement':{}}"), "null")
+    if r is .Err(e) { assert e.at == "Rules[0].Priority" && e.why.contains("\"P\"") } else { assert false }
+}

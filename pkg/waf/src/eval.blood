@@ -1,0 +1,618 @@
+namespace waf
+
+/// What a rule did to the request. The `May*` states depend on something the simulator cannot know.
+@derive(Copy, Eq, Show, std.Json)
+pub enum State {
+    /// Not evaluated: an earlier rule ended the evaluation, or the group's scope-down did not match.
+    Skipped
+    Passed
+    Matched
+    Terminated
+    MayMatch
+    MayTerminate
+}
+
+@derive(std.Json)
+pub struct RuleTrace {
+    pub state: State
+    /// `false` when an earlier uncertain rule might have ended the evaluation first.
+    pub certain: bool
+    pub note: str
+}
+
+@derive(std.Json)
+pub struct NodeTrace { pub result: Option<Truth>, pub note: str }
+
+/// One way the evaluation can end. `rule` is `None` for the default action.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Outcome { pub action: Action, pub rule: Option<u64>, pub certain: bool }
+
+@derive(std.Json)
+pub struct Report {
+    pub request: str
+    /// The final action, or `None` when the possible outcomes disagree.
+    pub verdict: Option<Action>
+    /// Every way the evaluation can end, in evaluation order. The last one applies when nothing
+    /// uncertain intervenes.
+    pub outcomes: Vec<Outcome>
+    pub summary: str
+    pub labels: Vec<str>
+    pub possible_labels: Vec<str>
+    /// Parallel to `Outline.rules`.
+    pub rules: Vec<RuleTrace>
+    /// Parallel to `Outline.nodes`.
+    pub nodes: Vec<NodeTrace>
+}
+
+/// Labels on the request. `open` lists prefixes under which an unresolved group may have added any label.
+priv struct Labels { sure: Vec<str>, maybe: Vec<str>, open: Vec<str> }
+
+priv struct Run {
+    rules: Vec<RuleTrace>
+    nodes: Vec<NodeTrace>
+    outcomes: Vec<Outcome>
+    final_labels: Labels
+}
+
+/// How a chain ended: `through` holds the labels when evaluation can continue past it, `held` those of
+/// terminating matches that a Count override turned into plain matches.
+priv struct Walked { through: Option<Labels>, held: Option<Labels>, certain: bool }
+
+priv fn put(mut list: Vec<str>, x: str) {
+    if !list.contains(x) { list.push(x.clone()) }
+}
+
+/// The labels known when either path may have been taken.
+priv fn join_labels(a: Labels, b: Labels) -> Labels {
+    let out = Labels { sure: [], maybe: a.maybe.clone(), open: a.open.clone() }
+    for x in a.sure { if b.sure.contains(x) { put(mut out.sure, x) } else { put(mut out.maybe, x) } }
+    for x in b.sure { if !a.sure.contains(x) { put(mut out.maybe, x) } }
+    for x in b.maybe { put(mut out.maybe, x) }
+    for x in b.open { put(mut out.open, x) }
+    out
+}
+
+priv fn join_paths(move a: Option<Labels>, move b: Option<Labels>) -> Option<Labels> {
+    match (move a, move b) {
+        (.Some(x), .Some(y)) => .Some(join_labels(x, y))
+        (.Some(x), .None) => .Some(x)
+        (.None, .Some(y)) => .Some(y)
+        (.None, .None) => .None
+    }
+}
+
+pub fn evaluate(p: Plan, r: Request) -> Report {
+    let start = Labels { sure: r.labels.clone(), maybe: [], open: [] }
+    let run = Run {
+        rules: [RuleTrace { state: .Skipped, certain: true, note: "" } for _ in 0..p.outline.rules.len()]
+        nodes: [NodeTrace { result: .None, note: "" } for _ in 0..p.outline.nodes.len()]
+        outcomes: []
+        final_labels: start.clone()
+    }
+    let walked = walk(mut run, p, r, p.outline.chain, move start, true, false)
+    if walked.through is .Some(labels) {
+        run.outcomes.push(Outcome { action: p.outline.default_action, rule: .None, certain: walked.certain })
+        run.final_labels = labels.clone()
+    }
+    let verdict: Option<Action> = .Some(run.outcomes[0].action)
+    for o in run.outcomes { if o.action != run.outcomes[0].action { verdict = .None } }
+    let summary = summarize(p.outline, verdict, run.outcomes)
+    let Run { rules, nodes, outcomes, final_labels } = move run
+    let Labels { sure, maybe, .. } = move final_labels
+    Report { request: r.name.clone(), verdict, outcomes, summary, labels: sure, possible_labels: maybe, rules, nodes }
+}
+
+pub fn Action.past(a: Action) -> str {
+    match a {
+        .Allow => "Allowed"
+        .Block => "Blocked"
+        .Count => "Counted"
+        .Captcha => "Stopped by a CAPTCHA"
+        .Challenge => "Stopped by a challenge"
+        .Monetize => "Stopped for payment"
+    }
+}
+
+priv fn cause(shown: Outline, o: Outcome) -> str {
+    match o.rule {
+        .Some(id) => "rule \"${shown.rules[id].path}\""
+        .None => "the default action"
+    }
+}
+
+priv fn summarize(shown: Outline, verdict: Option<Action>, outcomes: Vec<Outcome>) -> str {
+    let last = outcomes[outcomes.len() - 1]
+    if outcomes.len() == 1 { return "${last.action.past()} by ${cause(shown, last)}." }
+    let names: Vec<str> = []
+    for o in outcomes { if o != last { put(mut names, cause(shown, o)) } }
+    if verdict is .Some(a) { return "${a.past()}, by ${std.text.join(names, " or ")} or ${cause(shown, last)}." }
+    "Depends on ${std.text.join(names, ", ")}. Otherwise ${std.text.ascii_lower_str(last.action.past())} by ${cause(shown, last)}."
+}
+
+/// Whether `a` ends the evaluation for this request. A valid token turns CAPTCHA and Challenge into Count.
+/// AWS: https://docs.aws.amazon.com/waf/latest/developerguide/waf-captcha-and-challenge-actions.html
+/// Monetize always ends it, although a client that pays gets the content.
+/// AWS: https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-action.html#waf-rule-action-monetize-behavior
+priv fn ends(a: Action, r: Request) -> bool {
+    match a {
+        .Allow | .Block | .Monetize => true
+        .Count => false
+        .Captcha => !r.captcha_token
+        .Challenge => !r.challenge_token
+    }
+}
+
+priv fn assumed(p: Plan, r: Request, id: u64) -> Option<Truth> {
+    for a in r.assume {
+        if a.rule == p.outline.rules[id].path {
+            return .Some(match a.outcome { .Match => .Match, .NoMatch => .NoMatch })
+        }
+    }
+    .None
+}
+
+/// Evaluates `ids` in order. `certain` says the request surely reaches the first of them; `counting` that a
+/// terminating match inside only counts: a group set to Count still stops at its first terminating rule.
+/// AWS: https://docs.aws.amazon.com/waf/latest/developerguide/web-acl-rule-group-override-options.html#web-acl-rule-group-override-options-rule-group
+priv fn walk(mut run: Run, p: Plan, r: Request, ids: Vec<u64>, move labels: Labels, certain: bool, counting: bool) -> Walked {
+    let live = move labels
+    let held: Option<Labels> = .None
+    let sure = certain
+    for id in ids {
+        run.rules[id].certain = sure
+        let forced = assumed(p, r, id)
+        // Labels a statement adds go on the request after the rule, so only later rules can match them.
+        let added = Labels { sure: [], maybe: [], open: [] }
+        let result: Truth = match p.outline.rules[id].root {
+            .Some(root) => check(mut run, p, r, root, live, mut added)
+            .None => .Match
+        }
+        for l in added.sure { put(mut live.sure, l) }
+        for l in added.open { put(mut live.open, l) }
+        let in_scope = !(result is .NoMatch)
+        if forced is .Some(t) {
+            result = t
+            run.rules[id].note = "Result set by an assumption."
+        }
+        if p.outline.rules[id].group is .Some(g) {
+            // Even a group assumed not to match may have labelled the request, as rules in it can just count.
+            if !g.resolved && (in_scope || !(result is .NoMatch)) { put(mut live.open, p.scopes[id]) }
+            if result is .NoMatch {
+                run.rules[id].state = .Passed
+                if forced is .None { run.rules[id].note = "The scope-down statement did not match, so the group was not evaluated." }
+                continue
+            }
+            let counts = p.outline.rules[id].count_only
+            if !g.resolved {
+                if forced is .Some(_) {
+                    run.rules[id].state = if counts { .Matched } else { .Terminated }
+                    if counts { continue }
+                    if counting { return Walked { through: .None, held: join_paths(move held, .Some(live)), certain: sure } }
+                    finish(mut run, .Block, id, sure, live)
+                    return Walked { through: .None, held: .None, certain: sure }
+                }
+                run.rules[id].note = if g.managed {
+                    "AWS does not publish the contents of managed rule groups, so this result is unknown."
+                } else { "Add this rule group to the referenced resources to evaluate it." }
+                if counts || counting {
+                    run.rules[id].state = .MayMatch
+                    continue
+                }
+                run.rules[id].state = .MayTerminate
+                for a in g.endings {
+                    if ends(a, r) { finish(mut run, a, id, false, live) }
+                }
+                sure = false
+                continue
+            }
+            let before = run.outcomes.len()
+            let inner = walk(mut run, p, r, g.members, live.clone(), sure && result is .Match, counting || counts)
+            let Walked { through, held: caught, .. } = move inner
+            let may_end = run.outcomes.len() > before
+            let stopped = through is .None
+            let hit = caught is .Some(_)
+            run.rules[id].state = group_state(result, may_end, hit, stopped)
+            let onward = move through
+            if counts && !counting {
+                onward = join_paths(move onward, move caught)
+            } else { held = join_paths(move held, move caught) }
+            if result is .Unknown { onward = join_paths(move onward, .Some(live)) }
+            let .Some(next) = move onward else { return Walked { through: .None, held, certain: sure } }
+            live = next
+            if may_end { sure = false }
+            continue
+        }
+        let action = p.outline.rules[id].action ?? Action.Count
+        let final = ends(action, r)
+        match result {
+            .NoMatch => { run.rules[id].state = .Passed }
+            .Match => {
+                for l in p.outline.rules[id].labels { put(mut live.sure, l) }
+                run.rules[id].state = if final { .Terminated } else { .Matched }
+                if final {
+                    if counting { return Walked { through: .None, held: join_paths(move held, .Some(live)), certain: sure } }
+                    finish(mut run, action, id, sure, live)
+                    return Walked { through: .None, held: .None, certain: sure }
+                }
+            }
+            .Unknown => {
+                run.rules[id].state = if final { .MayTerminate } else { .MayMatch }
+                if !final {
+                    for l in p.outline.rules[id].labels { if !live.sure.contains(l) { put(mut live.maybe, l) } }
+                    continue
+                }
+                let ended = live.clone()
+                for l in p.outline.rules[id].labels { put(mut ended.sure, l) }
+                if counting { held = join_paths(move held, .Some(ended)) } else {
+                    finish(mut run, action, id, false, ended)
+                    sure = false
+                }
+            }
+        }
+    }
+    Walked { through: .Some(live), held, certain: sure }
+}
+
+priv fn group_state(scope: Truth, may_end: bool, caught: bool, stopped: bool) -> State {
+    if stopped && scope is .Match { return if caught && !may_end { .Matched } else { .Terminated } }
+    if may_end { return .MayTerminate }
+    if caught { return .MayMatch }
+    if scope is .Unknown { return .MayMatch }
+    .Passed
+}
+
+priv fn finish(mut run: Run, action: Action, id: u64, certain: bool, labels: Labels) {
+    run.outcomes.push(Outcome { action, rule: .Some(id), certain })
+    run.final_labels = labels.clone()
+}
+
+/// Evaluates a statement against `labels`. Those it adds itself go to `added`.
+priv fn check(mut run: Run, p: Plan, r: Request, id: u64, labels: Labels, mut added: Labels) -> Truth {
+    let kids = p.outline.nodes[id].kids
+    let note = ""
+    let result: Truth = match p.ops[id] {
+        .All => {
+            let t: Truth = .Match
+            for k in kids { t = t.both(check(mut run, p, r, k, labels, mut added)) }
+            t
+        }
+        .Any => {
+            let t: Truth = .NoMatch
+            for k in kids { t = t.either(check(mut run, p, r, k, labels, mut added)) }
+            t
+        }
+        .Invert => check(mut run, p, r, kids[0], labels, mut added).negate()
+        .Bytes { look, how, needle } => {
+            inspect(look, r, mut note) { d => holds(d, needle, how) }
+        }
+        .Regex { look, matchers } => {
+            inspect(look, r, mut note) { d => matchers.any { m => regex.is_match_bytes(m, d) } }
+        }
+        .Size { look, cmp, size } => {
+            inspect(look, r, mut note) { d => compare(d.len(), cmp, size) }
+        }
+        .Address { ranges, via } => {
+            match addresses(r, via) {
+                .Fixed { result, why } => { note = why; result }
+                .List(ips) => {
+                    let hit = ips.any { ip => ranges.any { c => c.contains(ip) } }
+                    note = if hit { "The address is in the set." } else { "The address is not in the set." }
+                    Truth.of(hit)
+                }
+            }
+        }
+        .Geo { countries, via } => {
+            match first_address(r, via) {
+                .Fixed { result, why } => { note = why; result }
+                .List(ips) => geo(r, ips[0], countries, via is .Some(_), mut added, mut note)
+            }
+        }
+        .Asn { numbers, via } => {
+            match first_address(r, via) {
+                .Fixed { result, why } => { note = why; result }
+                .List(ips) => {
+                    let asn: Option<u64> = .None
+                    if r.fact(ips[0]) is .Some(f) { asn = f.asn }
+                    match asn {
+                        .Some(n) => { note = "ASN $n"; Truth.of(numbers.contains(n)) }
+                        .None => { note = "The sample request gives no ASN for this address."; .Unknown }
+                    }
+                }
+            }
+        }
+        .Label { key, by_namespace, scope } => find_label(labels, key, by_namespace, scope, mut note)
+        .Rate { limit, window, via } => {
+            let scoped: Truth = .Match
+            for k in kids { scoped = check(mut run, p, r, k, labels, mut added) }
+            let over: Truth = match first_address(r, via) {
+                .Fixed { result, why } => { note = why; result }
+                .List(_) => match (limit, r.rate) {
+                    (.Some(most), .Some(pace)) => {
+                        let n = pace.within(window)
+                        note = "$n requests in ${window}s, limit $most."
+                        Truth.of(n > most)
+                    }
+                    (.None, _) => { note = "The template leaves these settings to the deployment."; .Unknown }
+                    _ => { note = "The sample request gives no request rate."; .Unknown }
+                }
+            }
+            scoped.both(over)
+        }
+        .Opaque { why, opens } => {
+            if !opens.is_empty() { put(mut added.open, opens) }
+            note = why.clone()
+            .Unknown
+        }
+    }
+    run.nodes[id].result = .Some(result)
+    run.nodes[id].note = note
+    result
+}
+
+priv fn compare(n: u64, cmp: Compare, size: u64) -> bool {
+    match cmp {
+        .Eq => n == size
+        .Ne => n != size
+        .Le => n <= size
+        .Lt => n < size
+        .Ge => n >= size
+        .Gt => n > size
+    }
+}
+
+priv fn is_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+priv fn holds(d: [u8], needle: [u8], how: Position) -> bool {
+    match how {
+        .Exactly => std.bytes.eq(d, needle)
+        .StartsWith => std.bytes.starts_with(d, needle)
+        .EndsWith => std.bytes.ends_with(d, needle)
+        .Contains => needle.len() == 0 || std.bytes.find(d, 0, d.len(), needle) < d.len()
+        .ContainsWord => {
+            let at: u64 = 0
+            while needle.len() > 0 && at + needle.len() <= d.len() {
+                let hit = std.bytes.find(d, at, d.len(), needle)
+                if hit >= d.len() { return false }
+                let end = hit + needle.len()
+                if (hit == 0 || !is_word_byte(d[hit - 1])) && (end == d.len() || !is_word_byte(d[end])) { return true }
+                at = hit + 1
+            }
+            false
+        }
+    }
+}
+
+priv enum Extract { Fixed { result: Truth, why: str }, Values(Vec<Vec<u8>>) }
+
+/// Runs `hits` on each transformed value of the component; one hit is a match. A missing component never matches.
+/// AWS: https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-fields-list.html
+priv fn inspect(look: Look, r: Request, mut note: str, hits: [u8] -> bool) -> Truth {
+    match extract(look.field, r) {
+        .Fixed { result, why } => { note = why; result }
+        .Values(values) => {
+            for v in values {
+                let d = v.clone()
+                for t in look.transforms { d = t.apply(d) }
+                if hits(d) {
+                    note = "Matched on \"${preview(d)}\"."
+                    return .Match
+                }
+                note = "Saw \"${preview(d)}\"."
+            }
+            if values.is_empty() { note = "The request has no such component." }
+            .NoMatch
+        }
+    }
+}
+
+priv fn oversized(f: Fallback, what: str) -> Option<Extract> {
+    match f {
+        .Continue => .None
+        .Match => .Some(.Fixed { result: .Match, why: "The $what is over the inspection limit, which counts as a match." })
+        .NoMatch => .Some(.Fixed { result: .NoMatch, why: "The $what is over the inspection limit, which counts as no match." })
+    }
+}
+
+priv fn values_of(text: str) -> Extract { .Values([std.bytes.of_str(text)]) }
+
+priv fn optional(text: Option<str>, missing: Truth, why: str) -> Extract {
+    match text {
+        .Some(t) => values_of(t)
+        .None => .Fixed { result: missing, why: why.clone() }
+    }
+}
+
+/// How much of the headers, or of the cookies, is inspected.
+/// AWS: https://docs.aws.amazon.com/waf/latest/developerguide/waf-oversize-request-components.html
+priv const HEADER_BYTES: u64 = 8192
+priv const HEADER_COUNT: u64 = 200
+
+priv fn extract(f: Field, r: Request) -> Extract {
+    match f {
+        .Method => values_of(r.method)
+        .UriPath => values_of(r.path)
+        .QueryString => values_of(r.query)
+        .Fragment { missing } => optional(r.fragment, Truth.of(missing is .Match), "The request has no URI fragment.")
+        .OneHeader(name) => optional(r.header(name), .NoMatch, "The request has no $name header.")
+        .OneQueryArg(name) => .Values([
+            std.bytes.of_str(q.value) for q in pairs(r.query, "&") if std.text.eq_ignore_ascii_case(q.name, name)
+        ])
+        .AllQueryArgs => .Values([std.bytes.of_str(q.value) for q in pairs(r.query, "&")])
+        .Body { oversize, limit } => {
+            if r.body.len() > limit { if oversized(oversize, "body") is .Some(x) { return x } }
+            let raw = std.bytes.of_str(r.body)
+            raw.truncate(limit)
+            .Values([raw])
+        }
+        .JsonBody { oversize, limit, paths, part, invalid } => {
+            if r.body.len() > limit { if oversized(oversize, "body") is .Some(x) { return x } }
+            let raw = std.bytes.of_str(r.body)
+            raw.truncate(limit)
+            let out: Vec<Vec<u8>> = []
+            if !json_elements(raw, paths, part, mut out) {
+                match invalid {
+                    // What came before the error is all there is to inspect.
+                    .None => {}
+                    .Some(.Continue) => { return .Values([raw]) }
+                    .Some(.Match) => { return .Fixed { result: .Match, why: "The body is not valid JSON, which counts as a match." } }
+                    .Some(.NoMatch) => { return .Fixed { result: .NoMatch, why: "The body is not valid JSON, which counts as no match." } }
+                }
+            }
+            .Values(out)
+        }
+        .Headers { pick, part, oversize } => components(r.headers, pick, part, oversize, "headers")
+        .Cookies { pick, part, oversize } => components(pairs(r.header("cookie") ?? "", ";"), pick, part, oversize, "cookies")
+        .HeaderOrder { oversize } => {
+            let fit = within_limit(r.headers)
+            if fit < r.headers.len() { if oversized(oversize, "headers") is .Some(x) { return x } }
+            let names: Vec<str> = [std.text.ascii_lower_str(r.headers[i].name) for i in 0..fit]
+            values_of(std.text.join(names, ":"))
+        }
+        .Ja3 => optional(r.ja3, .Unknown, "The sample request gives no JA3 fingerprint.")
+        .Ja4 => optional(r.ja4, .Unknown, "The sample request gives no JA4 fingerprint.")
+    }
+}
+
+/// How many of the headers, or of the cookies, fit within the limits. The rest are not inspected.
+priv fn within_limit(list: Vec<Header>) -> u64 {
+    let most = std.num.min(list.len(), HEADER_COUNT)
+    let size: u64 = 0
+    for i in 0..most {
+        size += list[i].name.len() + list[i].value.len()
+        if size > HEADER_BYTES { return i }
+    }
+    most
+}
+
+priv fn components(list: Vec<Header>, pick: Pick, part: Part, oversize: Fallback, what: str) -> Extract {
+    let fit = within_limit(list)
+    if fit < list.len() { if oversized(oversize, what) is .Some(x) { return x } }
+    let out: Vec<Vec<u8>> = []
+    for i in 0..fit {
+        let h = list[i]
+        let keep = match pick {
+            .Every => true
+            .Only(names) => names.any { n => std.text.eq_ignore_ascii_case(n, h.name) }
+            .Except(names) => !names.any { n => std.text.eq_ignore_ascii_case(n, h.name) }
+        }
+        if !keep { continue }
+        if part != .Value { out.push(std.bytes.of_str(h.name)) }
+        if part != .Key { out.push(std.bytes.of_str(h.value)) }
+    }
+    .Values(out)
+}
+
+/// Whether `at` is to be inspected. Without `paths`, everything is.
+priv fn listed_path(paths: Option<Vec<str>>, at: str) -> bool {
+    match paths {
+        .None => true
+        .Some(list) => list.any { p => under(at, p) }
+    }
+}
+
+/// Whether the location `at` is the pointer `path` or sits below it.
+priv fn under(at: str, path: str) -> bool {
+    let a = at.split("/")
+    let b = path.split("/")
+    if a.len() < b.len() { return false }
+    for i in 0..b.len() { if b[i] != "*" && a[i] != b[i] { return false } }
+    true
+}
+
+priv enum Found { Fixed { result: Truth, why: str }, List(Vec<Ip>) }
+
+priv fn first_address(r: Request, via: Option<Forwarded>) -> Found {
+    match via {
+        .Some(f) => read_forwarded(r, f, .First)
+        .None => .List([r.ip])
+    }
+}
+
+priv fn addresses(r: Request, via: Option<Forwarded>) -> Found {
+    match via {
+        .Some(f) => read_forwarded(r, f, f.spot)
+        .None => .List([r.ip])
+    }
+}
+
+/// A missing header never matches; an unreadable address takes the configured fallback. `Any` reads the
+/// last ten addresses.
+/// AWS: https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-forwarded-ip-address.html
+priv fn read_forwarded(r: Request, f: Forwarded, spot: Spot) -> Found {
+    let .Some(text) = r.header(f.header) else {
+        return .Fixed { result: .NoMatch, why: "The request has no ${f.header} header, so this cannot match." }
+    }
+    let parts = text.split(",")
+    let from: u64 = match spot {
+        .First => 0
+        .Last => parts.len() - 1
+        .Any => if parts.len() > 10 { parts.len() - 10 } else { 0 }
+    }
+    let to: u64 = if spot is .First { 1 } else { parts.len() }
+    let out: Vec<Ip> = []
+    for i in from..to {
+        let .Some(ip) = Ip.parse(parts[i].trim()) else {
+            return .Fixed { result: f.fallback, why: "${f.header} holds an invalid address, so the fallback applies." }
+        }
+        out.push(ip)
+    }
+    .List(out)
+}
+
+/// Geo statements label the request with its origin whether or not they match.
+/// AWS: https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-geo-match.html#waf-rule-statement-geo-how-it-works
+priv fn geo(r: Request, ip: Ip, countries: Vec<str>, forwarded: bool, mut labels: Labels, mut note: str) -> Truth {
+    let prefix = if forwarded { "awswaf:forwardedip:geo:" } else { "awswaf:clientip:geo:" }
+    if r.fact(ip) is .Some(f) && !f.country.is_empty() {
+        put(mut labels.sure, "${prefix}country:${f.country}")
+        if f.area.is_empty() {
+            put(mut labels.open, "${prefix}region:")
+        } else { put(mut labels.sure, "${prefix}region:${f.country}-${f.area}") }
+        note = "Country ${f.country}."
+        return Truth.of(countries.contains(f.country))
+    }
+    put(mut labels.open, prefix)
+    note = "The sample request gives no country for this address."
+    .Unknown
+}
+
+/// Whether `label` satisfies the key. A key without the `awswaf:` prefix is local to `scope`, and may
+/// leave out leading namespaces.
+/// AWS: https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-label-match.html
+priv fn label_fits(label: str, key: str, by_namespace: bool, scope: str) -> bool {
+    let whole = key.starts_with("awswaf:")
+    if whole { return if by_namespace { label.starts_with(as_namespace(key)) } else { label == key } }
+    if !label.starts_with(scope) { return false }
+    let local: view str = label[scope.len()..label.len()]
+    if by_namespace {
+        let ns = as_namespace(key)
+        return local.starts_with(ns) || local.contains(":$ns")
+    }
+    local == key || local.ends_with(":$key")
+}
+
+priv fn as_namespace(key: str) -> str { if key.ends_with(":") { key.clone() } else { "$key:" } }
+
+priv fn find_label(labels: Labels, key: str, by_namespace: bool, scope: str, mut note: str) -> Truth {
+    for l in labels.sure {
+        if label_fits(l, key, by_namespace, scope) {
+            note = "Found $l."
+            return .Match
+        }
+    }
+    for l in labels.maybe {
+        if label_fits(l, key, by_namespace, scope) {
+            note = "$l may be present."
+            return .Unknown
+        }
+    }
+    let whole = if key.starts_with("awswaf:") { key.clone() } else { scope.clone() }
+    for prefix in labels.open {
+        if whole.starts_with(prefix) || (by_namespace && prefix.starts_with(whole)) {
+            note = "An unresolved rule may have added labels under $prefix"
+            return .Unknown
+        }
+    }
+    note = "The label is not on the request."
+    .NoMatch
+}

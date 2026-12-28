@@ -1,0 +1,116 @@
+namespace waf_wasm.tests
+
+/// Fixtures write `'` for `"`.
+fn quoted(text: str) -> str { text.replace("'", "\"") }
+
+/// `text` as a JSON string.
+fn lit(text: str) -> str { std.json.Value.Str { value: text.clone() }.encode() }
+
+// Every value a person can choose carries the marker `zq`, in a few shapes.
+fn doc(extra: str) -> str {
+    let bytes = "'FieldToMatch':{'SingleHeader':{'Name':'x-zqheader'}},'PositionalConstraint':'CONTAINS','TextTransformations':[{'Priority':0,'Type':'LOWERCASE'}]"
+    quoted("{'WebACL':{'Name':'zqacl','Id':'zqid','ARN':'arn:aws:wafv2:us-east-1:zq111:regional/webacl/zqacl/zqid','Description':'zq words','DefaultAction':{'Allow':{'CustomRequestHandling':{'InsertHeaders':[{'Name':'zqins','Value':'zqval'}]}}},'CustomResponseBodies':{'zqbody':{'ContentType':'TEXT_PLAIN','Content':'zq text'}},'TokenDomains':['zq.example.com'],'zqUnknownKey':'zq','zqCustomer':987654321,'Tags':[{'Key':'zqtag','Value':987654322}],'zqList':[[987654323]],'VisibilityConfig':{'MetricName':'zqmetric'},'Rules':[
+        {'Name':'zqips','Priority':0,'Action':{'Allow':{}},'Statement':{'IPSetReferenceStatement':{'ARN':'arn:aws:wafv2:us-east-1:zq111:regional/ipset/zqset/zqid2'}}},
+        {'Name':'zqagent','Priority':1,'Action':{'Count':{}},'RuleLabels':[{'Name':'zqns:zqlabel'}],'Statement':{'OrStatement':{'Statements':[{'ByteMatchStatement':{'SearchString':'zqneedle',$bytes}},{'RegexMatchStatement':{'RegexString':'zq[0-9]+','FieldToMatch':{'UriPath':{}},'TextTransformations':[]}}]}}},
+        {'Name':'zqlabelled','Priority':2,'Action':{'Block':{'CustomResponse':{'ResponseCode':403,'CustomResponseBodyKey':'zqbody'}}},'Statement':{'AndStatement':{'Statements':[{'LabelMatchStatement':{'Scope':'LABEL','Key':'zqns:zqlabel'}},{'LabelMatchStatement':{'Scope':'NAMESPACE','Key':'awswaf:zq111:webacl:zqacl:zqns:'}}]}}},
+        {'Name':'zqgroup','Priority':3,'OverrideAction':{'None':{}},'Statement':{'RuleGroupReferenceStatement':{'ARN':'arn:aws:wafv2:us-east-1:zq111:regional/rulegroup/zqteam/zqid3','RuleActionOverrides':[{'Name':'zqmissing','ActionToUse':{'Count':{}}},{'Name':'zqinner','ActionToUse':{'Block':{}}}]}}},
+        {'Name':'zqvendor','Priority':4,'OverrideAction':{'None':{}},'Statement':{'ManagedRuleGroupStatement':{'VendorName':'Zqvendor','Name':'zqproduct'}}},
+        {'Name':'zqcrs','Priority':5,'OverrideAction':{'None':{}},'Statement':{'ManagedRuleGroupStatement':{'VendorName':'AWS','Name':'AWSManagedRulesCommonRuleSet'}}},
+        {'Name':'zqrate','Priority':6,'Action':{'Block':{}},'Statement':{'RateBasedStatement':{'Limit':100,'AggregateKeyType':'FORWARDED_IP','ForwardedIPConfig':{'HeaderName':'x-zqfwd','FallbackBehavior':'MATCH'}}}},
+        {'Name':'zqcookie','Priority':7,'Action':{'Block':{}},'Statement':{'SizeConstraintStatement':{'FieldToMatch':{'Cookies':{'MatchPattern':{'IncludedCookies':['zqsid']},'MatchScope':'ALL','OversizeHandling':'CONTINUE'}},'ComparisonOperator':'GT','Size':10,'TextTransformations':[]}}},
+        {'Name':'zqarg','Priority':8,'Action':{'Allow':{}},'Statement':{'SqliMatchStatement':{'FieldToMatch':{'SingleQueryArgument':{'Name':'zqarg'}},'TextTransformations':[]}}}$extra
+    ]}}")
+}
+
+fn shared() -> str {
+    quoted("{'IPSets':[{'Name':'zqset','Addresses':['203.0.113.77/32','2001:db8:77::/48']}],'RuleGroups':[{'Name':'zqteam','Rules':[{'Name':'zqinner','Priority':0,'Action':{'Block':{}},'Statement':{'AsnMatchStatement':{'AsnList':[65077]}}}]}],'zqTop':['zq']}")
+}
+
+fn requests() -> Vec<str> {
+    [
+        quoted("{'name':'zqreq','uri':'/zqpath?zqarg=zq1','ip':'203.0.113.77','country':'TH','headers':{'x-zqheader':'ZQNEEDLE','x-zqfwd':'zqbad','cookie':'zqsid=zq12345678'},'body':'zqpay','labels':['awswaf:zq111:webacl:zqacl:zqpre','zqloose']}"),
+        quoted("{'name':'zqother','uri':'/zq-plain','ip':'10.0.0.1','country':'TH','region':'10','headers':{'x-zqheader':'none'}}"),
+        // Matches the labelling rule and stops at the one that reads the label.
+        quoted("{'name':'zqthird','uri':'/zq77','ip':'10.0.0.1','headers':{'x-zqheader':'has ZQNEEDLE'}}"),
+    ]
+}
+
+/// The bridge's answer with redaction on, without the parts that are meant to be real.
+fn redacted(current: str, previous: str) -> std.json.Value fails { std.json.Bad, NotFound } {
+    let list = std.text.join([lit(r) for r in requests()], ",")
+    let input = "{\"current\":${lit(current)},\"previous\":${lit(previous)},\"shared\":${lit(shared())},\"requests\":[$list],\"redact\":true}"
+    let answer = std.json.Value.parse(waf_wasm.respond(input))?
+    assert answer.get("fault")?.is_null()
+    answer.get("redacted")?
+}
+
+test "no value someone chose survives redaction" {
+    let old = doc(quoted(",{'Name':'zqgone','Priority':9,'Action':{'Block':{}},'Statement':{'GeoMatchStatement':{'CountryCodes':['KP']}}}")).replace("zqneedle", "zqformer")
+    let text = std.text.ascii_lower_str(redacted(doc(""), old)?.encode())
+    for secret in ["zq", "203.0.113", "2001:db8:77", "65077", "10.0.0.1", "98765432"] { assert !text.contains(secret) }
+    // It still says something: public names and structure stay.
+    for kept in ["awsmanagedrulescommonruleset", "rule-1", "ip-set-1", "country:th", "more than 100 requests"] { assert text.contains(kept) }
+}
+
+test "redaction changes wording, not results" {
+    let list = std.text.join([lit(r) for r in requests()], ",")
+    let input = "{\"current\":${lit(doc(""))},\"shared\":${lit(shared())},\"requests\":[$list],\"redact\":true}"
+    let answer = std.json.Value.parse(waf_wasm.respond(input))?
+    let real = answer.get("current")?
+    let shown = answer.get("redacted")?.get("current")?
+    for i in 0..3u64 {
+        let a = real.get("reports")?.at(i)?
+        let b = shown.get("reports")?.at(i)?
+        assert a.get("verdict")? == b.get("verdict")?
+        assert a.get("outcomes")? == b.get("outcomes")?
+        assert a.get("labels")?.len() == b.get("labels")?.len()
+    }
+    let rules = real.get("outline")?.get("rules")?
+    let masked = shown.get("outline")?.get("rules")?
+    assert rules.len() == masked.len()
+    for i in 0..rules.len() {
+        for key in ["id", "priority", "action", "overridden", "count_only", "root"] {
+            assert rules.at(i)?.get(key)? == masked.at(i)?.get(key)?
+        }
+        assert rules.at(i)?.get("group")?.is_null() == masked.at(i)?.get("group")?.is_null()
+    }
+    let nodes = real.get("outline")?.get("nodes")?
+    for i in 0..nodes.len() { assert nodes.at(i)?.get("kids")? == shown.get("outline")?.get("nodes")?.at(i)?.get("kids")? }
+    assert real.get("outline")?.get("findings")?.len() == shown.get("outline")?.get("findings")?.len()
+}
+
+test "redacted changes match the real ones" {
+    let answer = redacted(doc(""), doc("").replace("zqneedle", "zqformer").replace("'Limit':100".replace("'", "\""), "'Limit':50".replace("'", "\"")))?
+    assert answer.get("changes")?.len() == 2
+    let same = redacted(doc(""), doc(""))?
+    assert same.get("changes")?.len() == 0
+    let old = quoted("{'WebACL':{'Name':'zqacl','DefaultAction':{'Allow':{}},'Rules':[]},'IPSets':[{'Name':'zqset','Id':'zq1','LockToken':'zq1','Addresses':['203.0.113.77/32']}]}")
+    let sets = redacted(old.replace("zq1", "zq2").replace("113.77", "113.78"), old)?.get("changes")?
+    assert sets.len() == 1 && sets.at(0)?.get("fields")?.len() == 2
+    assert !sets.encode().contains("zq") && !sets.encode().contains("203.0.113")
+}
+
+test "real answers stay untouched and redaction is off by default" {
+    let input = "{\"current\":${lit(doc(""))},\"shared\":${lit(shared())},\"requests\":[]}"
+    let answer = std.json.Value.parse(waf_wasm.respond(input))?
+    assert answer.get("redacted")?.is_null()
+    assert answer.get("current")?.encode().contains("zqagent")
+}
+
+test "a template's own resources redact with it" {
+    let set = "'zqset':{'Type':'AWS::WAFv2::IPSet','Properties':{'Name':'zqoffice','Addresses':['203.0.113.0/24']}}"
+    let team = "'zqteam':{'Type':'AWS::WAFv2::RuleGroup','Properties':{'Name':'zqgroup','Rules':[{'Name':'zqin','Priority':0,'Action':{'Block':{}},'Statement':{'IPSetReferenceStatement':{'ARN':{'Fn::GetAtt':['zqset','Arn']}}}}]}}"
+    let site = "'zqsite':{'Type':'AWS::WAFv2::WebACL','Properties':{'Name':'zqacl','DefaultAction':{'Allow':{}},'Rules':[{'Name':'zqref','Priority':0,'OverrideAction':{'None':{}},'Statement':{'RuleGroupReferenceStatement':{'Arn':{'Fn::GetAtt':['zqteam','Arn']}}}}]}}"
+    let shown = redacted(quoted("{'Resources':{$set,$team,$site,${site.replace("zqsite", "zqsecond")}}}"), "")?
+    let text = std.text.ascii_lower_str(shown.encode())
+    for secret in ["zq", "203.0.113"] { assert !text.contains(secret) }
+    assert shown.get("current")?.get("outline")?.get("rules")?.len() == 2
+    assert text.contains("2 web acls")
+}
+
+test "a template with open values redacts to the same rules" {
+    let text = quoted("{'Parameters':{'zqmost':{'Type':'Number','Default':100}},'Resources':{'zqsite':{'Type':'AWS::WAFv2::WebACL','Properties':{'Name':{'Ref':'zqname'},'DefaultAction':{'Allow':{}},'Rules':[{'Name':{'Fn::Sub':'zq-@{zqenv}'},'Priority':0,'Action':{'Block':{}},'Statement':{'RateBasedStatement':{'Limit':{'Ref':'zqmost'},'AggregateKeyType':'IP'}}},{'Name':'zqopen','Priority':1,'Action':{'Block':{}},'Statement':{'RateBasedStatement':{'Limit':{'Fn::Sub':'zq@{zqlimit}'},'AggregateKeyType':'IP'}}},{'Name':'zqgeo','Priority':2,'Action':{'Block':{}},'Statement':{'GeoMatchStatement':{'CountryCodes':{'Ref':'zqcodes'}}}}]}}}}").replace("@", "$")
+    let shown = redacted(text, text)?
+    assert shown.get("current")?.get("outline")?.get("rules")?.len() == 3
+    assert !std.text.ascii_lower_str(shown.encode()).contains("zq")
+}

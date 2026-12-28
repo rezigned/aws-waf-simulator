@@ -1,0 +1,220 @@
+namespace waf.findings_tests
+
+/// Fixtures write `'` for `"`.
+fn json(text: str) -> std.json.Value { std.json.Value.parse(text.replace("'", "\"")) ?? std.json.Value.Null }
+
+fn bytes(field: str, how: str, needle: str) -> str {
+    "{'ByteMatchStatement':{'SearchString':'$needle','FieldToMatch':$field,'TextTransformations':[{'Priority':0,'Type':'NONE'}],'PositionalConstraint':'$how'}}"
+}
+fn path(how: str, needle: str) -> str { bytes("{'UriPath':{}}", how, needle) }
+fn agent(how: str, needle: str) -> str { bytes("{'SingleHeader':{'Name':'user-agent'}}", how, needle) }
+fn ips(name: str) -> str { "{'IPSetReferenceStatement':{'ARN':'arn:aws:wafv2:us-east-1:1:regional/ipset/$name/x'}}" }
+fn geo(codes: str) -> str { "{'GeoMatchStatement':{'CountryCodes':[$codes]}}" }
+fn not(s: str) -> str { "{'NotStatement':{'Statement':$s}}" }
+fn both(kind: str, a: str, b: str) -> str { "{'${kind}Statement':{'Statements':[$a,$b]}}" }
+fn size(op: str, n: u64) -> str {
+    "{'SizeConstraintStatement':{'FieldToMatch':{'UriPath':{}},'ComparisonOperator':'$op','Size':$n,'TextTransformations':[]}}"
+}
+fn rule(i: u64, action: str, statement: str) -> str {
+    "{'Name':'r$i','Priority':$i,'Action':{'$action':{}},'Statement':$statement}"
+}
+fn group(i: u64, over: str, extra: str) -> str {
+    "{'Name':'g','Priority':$i,'OverrideAction':{'$over':{}},'Statement':{'RuleGroupReferenceStatement':{'ARN':'arn:aws:wafv2:us-east-1:1:regional/rulegroup/team/x'$extra}}}"
+}
+fn managed(i: u64) -> str {
+    "{'Name':'crs','Priority':$i,'OverrideAction':{'None':{}},'Statement':{'ManagedRuleGroupStatement':{'VendorName':'AWS','Name':'X'}}}"
+}
+
+fn plan(top: Vec<str>, inner: Vec<str>) -> waf.Plan fails { waf.Invalid } {
+    let doc = "{'DefaultAction':{'Allow':{}},'Rules':[${std.text.join(top, ",")}]}"
+    let shared = "{'IPSets':[{'Name':'wide','Addresses':['10.0.0.0/8']},{'Name':'narrow','Addresses':['10.1.0.0/16']},{'Name':'other','Addresses':['11.0.0.0/8']},{'Name':'none','Addresses':[]}],'RuleGroups':[{'Name':'team','Rules':[${std.text.join(inner, ",")}]}]}"
+    waf.compile(json(doc), json(shared), waf.Options { search: .Plain })?
+}
+
+/// Findings as `Kind rule<others`, one per line.
+fn found(top: Vec<str>, inner: Vec<str>) -> str fails { waf.Invalid } {
+    let p = plan(top, inner)?
+    let lines: Vec<str> = []
+    for f in p.outline.findings {
+        let others: Vec<str> = [p.outline.rules[o].path.clone() for o in f.others]
+        let kind = match f.kind {
+            .Unreachable => "unreachable"
+            .NeverMatches => "never"
+            .AllowSkipsRules => "skips"
+            .UnusedOverride => "override"
+        }
+        lines.push("$kind ${p.outline.rules[f.rule].path}<${std.text.join(others, "+")}")
+    }
+    std.text.join(lines, " ")
+}
+
+test "a narrower rule after a broader stop is unreachable" {
+    for c in [
+        (path("STARTS_WITH", "/a"), path("STARTS_WITH", "/ab")),
+        (path("CONTAINS", "b"), path("EXACTLY", "/abc")),
+        (ips("wide"), ips("narrow")),
+        (geo("'US','TH'"), geo("'TH'")),
+        (size("GT", 10), size("GE", 11)),
+        (path("STARTS_WITH", "/"), agent("CONTAINS", "x")),
+        (path("CONTAINS", "x"), both("And", path("CONTAINS", "x"), geo("'TH'"))),
+        (both("Or", geo("'TH'"), path("CONTAINS", "x")), geo("'TH'")),
+        (not(ips("narrow")), not(ips("wide"))),
+    ] {
+        assert found([rule(0, "Block", c.0), rule(1, "Count", c.1)], [])? == "unreachable r1<r0"
+        // The reverse order proves nothing, unless the two are equivalent.
+        if c.0 != size("GT", 10) { assert found([rule(0, "Block", c.1), rule(1, "Count", c.0)], [])? == "" }
+    }
+}
+
+fn fits(n: u64, op: str, m: u64) -> bool {
+    match op { "EQ" => n == m, "NE" => n != m, "LE" => n <= m, "LT" => n < m, "GE" => n >= m, _ => n > m }
+}
+
+test "size comparisons hide each other only when every length says so" {
+    let ops = ["EQ", "NE", "LE", "LT", "GE", "GT"]
+    for op in ops { for n in 0..5u64 { for way in ops { for m in 0..5u64 {
+        // Paths are at least one byte long.
+        let hidden = true
+        for len in 1..9u64 { if fits(len, way, m) && !fits(len, op, n) { hidden = false } }
+        let claimed = found([rule(0, "Block", size(op, n)), rule(1, "Block", size(way, m))], [])?.contains("unreachable r1")
+        assert !claimed || hidden
+    } } } }
+}
+
+test "rules that let a request continue hide nothing" {
+    let s = path("CONTAINS", "x")
+    for action in ["Count", "Captcha", "Challenge"] {
+        assert found([rule(0, action, s), rule(1, "Block", s)], [])? == ""
+    }
+    // Different components or transformations see different text.
+    assert found([rule(0, "Block", path("CONTAINS", "x")), rule(1, "Block", agent("CONTAINS", "x"))], [])? == ""
+}
+
+test "labels and rates may change between equal statements" {
+    let label = "{'LabelMatchStatement':{'Scope':'LABEL','Key':'a'}}"
+    assert found([rule(0, "Block", label), rule(1, "Block", label)], [])? == ""
+    let rate = "{'RateBasedStatement':{'Limit':100,'AggregateKeyType':'IP'}}"
+    assert found([rule(0, "Block", rate), rule(1, "Block", rate)], [])? == ""
+}
+
+test "rule groups hide later rules only when their result counts" {
+    let s = path("CONTAINS", "x")
+    assert found([group(0, "None", ""), rule(1, "Block", s)], [rule(0, "Block", s)])? == "unreachable r1<g/r0"
+    assert found([group(0, "Count", ""), rule(1, "Block", s)], [rule(0, "Block", s)])? == ""
+    assert found([group(0, "Count", "")], [rule(0, "Block", s), rule(1, "Block", s)])? == "unreachable g/r1<g/r0"
+    let scoped = ",'ScopeDownStatement':${geo("'TH'")}"
+    assert found([group(0, "None", scoped), rule(1, "Block", s)], [rule(0, "Block", s)])? == ""
+    assert found([group(0, "None", scoped), rule(1, "Block", both("And", s, geo("'TH'")))], [rule(0, "Block", s)])? == "unreachable r1<g/r0"
+    // A hidden group is one finding, not one per rule in it.
+    assert found([rule(0, "Block", path("STARTS_WITH", "/")), group(1, "None", "")], [rule(0, "Block", s), rule(1, "Block", s)])? == "unreachable g<r0"
+}
+
+test "conditions no request can meet" {
+    assert found([rule(0, "Block", ips("none"))], [])? == "never r0<"
+    assert found([rule(0, "Block", both("And", geo("'TH'"), not(geo("'TH','US'"))))], [])? == "never r0<"
+    assert found([rule(0, "Block", both("And", path("EXACTLY", "/a"), path("STARTS_WITH", "/b")))], [])? == "never r0<"
+    // A rule that never matches cannot hide another.
+    assert found([rule(0, "Block", ips("none")), rule(1, "Block", ips("none"))], [])? == "never r0< never r1<"
+}
+
+test "an allow anyone can trigger is reported when protections follow" {
+    assert found([rule(0, "Allow", agent("CONTAINS", "x")), managed(1), rule(2, "Block", geo("'TH'"))], [])? == "skips r0<crs+r2"
+    assert found([rule(0, "Allow", ips("wide")), managed(1)], [])? == ""
+    assert found([rule(0, "Allow", both("And", ips("wide"), path("CONTAINS", "x"))), managed(1)], [])? == ""
+    assert found([rule(0, "Allow", both("Or", ips("wide"), path("CONTAINS", "x"))), managed(1)], [])? == "skips r0<crs"
+    assert found([rule(0, "Allow", ips("not-supplied")), managed(1)], [])? == ""
+    assert found([managed(0), rule(1, "Allow", agent("CONTAINS", "x")), rule(2, "Count", geo("'TH'"))], [])? == ""
+}
+
+test "overrides that change nothing" {
+    let s = path("CONTAINS", "x")
+    let over = ",'RuleActionOverrides':[{'Name':'gone','ActionToUse':{'Count':{}}},{'Name':'r0','ActionToUse':{'Block':{}}},{'Name':'r1','ActionToUse':{'Count':{}}}]"
+    assert found([group(0, "None", over)], [rule(0, "Block", s), rule(1, "Block", geo("'TH'"))])? == "override g< override g<g/r0"
+}
+
+// Soundness: whatever the analysis calls dead stays dead in the evaluator, over random web ACLs.
+
+fn leaf(mut t: std.Tape) -> str {
+    let how = ["EXACTLY", "STARTS_WITH", "ENDS_WITH", "CONTAINS", "CONTAINS_WORD"]
+    match t.pick(6) {
+        0 => ips(["wide", "narrow", "other", "none"][t.pick(4)])
+        1 => geo(["'TH'", "'US'", "'TH','US'"][t.pick(3)])
+        2 => size(["EQ", "NE", "LE", "LT", "GE", "GT"][t.pick(6)], t.pick(5))
+        3 => agent(how[t.pick(5)], ["a", "b", "ab"][t.pick(3)])
+        _ => path(how[t.pick(5)], ["/", "/a", "/ab", "a", "b"][t.pick(5)])
+    }
+}
+
+fn statement(mut t: std.Tape, depth: u64) -> str {
+    if depth == 0 { return leaf(mut t) }
+    match t.pick(5) {
+        0 => not(statement(mut t, depth - 1))
+        1 => both("And", statement(mut t, depth - 1), statement(mut t, depth - 1))
+        2 => both("Or", statement(mut t, depth - 1), statement(mut t, depth - 1))
+        _ => leaf(mut t)
+    }
+}
+
+fn random_plan(mut t: std.Tape) -> waf.Plan fails { waf.Invalid } {
+    let actions = ["Block", "Allow", "Count", "Captcha"]
+    let top: Vec<str> = []
+    let inner: Vec<str> = []
+    for i in 0..3u64 { top.push(rule(i + 1, actions[t.pick(4)], statement(mut t, 2))) }
+    if t.bool() {
+        for i in 0..2u64 { inner.push(rule(i, actions[t.pick(4)], statement(mut t, 1))) }
+        let scope = if t.bool() { ",'ScopeDownStatement':${leaf(mut t)}" } else { "" }
+        top.push(group(t.pick(2) * 10, if t.bool() { "Count" } else { "None" }, scope))
+    }
+    plan(top, inner)?
+}
+
+fn requests() -> Vec<waf.Request> fails { waf.Invalid } {
+    let out: Vec<waf.Request> = []
+    for uri in ["/", "/a", "/b", "/ab", "/a/b", "/abab"] {
+        for ip in ["10.1.2.3", "10.2.0.1", "11.0.0.1", "12.0.0.1"] {
+            for country in ["TH", "US", "DE"] {
+                for headers in ["", "'user-agent':'a'", "'user-agent':'b a'", "'user-agent':'ab'"] {
+                    // Clients on one address hold a token, so CAPTCHA rules let them continue.
+                    let token = ip == "10.2.0.1"
+                    out.push(waf.Request.from_json(json("{'uri':'$uri','ip':'$ip','country':'$country','captcha_token':$token,'headers':{$headers}}"))?)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The first dead rule that some request brings to life.
+fn wrongly_dead(p: waf.Plan, all: Vec<waf.Request>) -> Option<str> {
+    for r in all {
+        let report = waf.evaluate(p, r)
+        for f in p.outline.findings {
+            if !(f.kind is .Unreachable | .NeverMatches) { continue }
+            if !(report.rules[f.rule].state is .Skipped | .Passed) {
+                return .Some("${p.outline.rules[f.rule].path}: ${f.detail}")
+            }
+        }
+    }
+    .None
+}
+
+@tag("model")
+@timeout(ms: 240000)
+test "dead rules stay dead for every request, over random web ACLs" {
+    let all = requests()?
+    let unreachable: u64 = 0
+    let never: u64 = 0
+    for seed in 1..4001u64 {
+        let t = std.tape.fresh(seed)
+        let p = random_plan(mut t)?
+        for f in p.outline.findings {
+            if f.kind is .Unreachable { unreachable += 1 }
+            if f.kind is .NeverMatches { never += 1 }
+        }
+        let wrong = wrongly_dead(p, all)
+        assert wrong is .None
+    }
+    // The check means nothing unless both claims are made often.
+    assert unreachable > 500
+    assert never > 200
+}

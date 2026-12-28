@@ -1,0 +1,164 @@
+namespace waf_wasm
+
+/// What the page sends: documents as typed, so parse errors can point at a line and column.
+@derive(std.Json)
+struct Ask {
+    current: str
+    previous: str = ""
+    shared: str = ""
+    /// `auto`, `plain` or `base64`.
+    search: str = "auto"
+    /// Request objects as JSON text, one per sample.
+    requests: Vec<str> = []
+    /// Also answer with names and values replaced, for sharing.
+    redact: bool = false
+}
+
+@derive(std.Json)
+struct Side { outline: waf.Outline, reports: Vec<waf.Report> }
+
+/// The answer in placeholders, with the masked documents.
+@derive(std.Json)
+struct Redacted { current: Side, previous: Option<Side>, changes: Vec<waf.Change>, before: str, after: str, shared: str }
+
+/// `source` is the input at fault: `current`, `previous`, `shared` or `request N`.
+@derive(std.Json)
+struct Fault { source: str, at: str, why: str }
+
+@derive(std.Json)
+struct Answer {
+    fault: Option<Fault>
+    current: Option<Side>
+    previous: Option<Side>
+    changes: Vec<waf.Change>
+    redacted: Option<Redacted>
+}
+
+fn read(text: str, source: str) -> std.json.Value fails { Fault } {
+    let parsed = try std.json.Value.parse(text)
+    match move parsed {
+        .Ok(v) => v
+        .Err(e) => {
+            let at = e.location(std.bytes.of_str(text))
+            let wanted = if e.expected == "str" { "a string in double quotes" } else { e.expected.clone() }
+            fail Fault { source: source.clone(), at: "line ${at.line}, column ${at.column}", why: "Not valid JSON: expected $wanted." }
+        }
+    }
+}
+
+struct Work { plan: waf.Plan, reports: Vec<waf.Report> }
+
+fn work(doc: std.json.Value, shared: std.json.Value, ask: Ask, source: str) -> Work fails { Fault } {
+    let search: waf.SearchEncoding = match ask.search {
+        "plain" => .Plain
+        "base64" => .Base64
+        _ => .Auto
+    }
+    let plan = waf.compile(doc, shared, waf.Options { search }) catch {
+        waf.Invalid { at, why } => fail Fault { source: source.clone(), at, why }
+    }
+    let reports: Vec<waf.Report> = []
+    for i in 0..ask.requests.len() {
+        let from = "request $i"
+        let v = read(ask.requests[i], from)?
+        let request = waf.Request.from_json(v) catch {
+            waf.Invalid { at, why } => fail Fault { source: from, at, why }
+        }
+        reports.push(waf.evaluate(plan, request))
+    }
+    Work { plan, reports }
+}
+
+fn side(move w: Work) -> Side {
+    let Work { plan, reports } = move w
+    Side { outline: waf.Plan.into_outline(move plan), reports }
+}
+
+/// `w` with masked wording. `text` and `shared` are the masked documents it was compiled from.
+fn redacted(mut m: waf.Mask, w: Work, text: str, shared: str) -> Side fails { Fault } {
+    let doc = read(text, "redaction")?
+    let resources = read(shared, "redaction")?
+    let plan = waf.compile(doc, resources, waf.Options { search: .Plain }) catch {
+        waf.Invalid { at, why } => fail Fault { source: "redaction", at, why }
+    }
+    // The ids of the two must line up, or a result would sit on the wrong rule.
+    if plan.outline.rules.len() != w.plan.outline.rules.len() || plan.outline.nodes.len() != w.plan.outline.nodes.len() {
+        fail Fault { source: "redaction", at: "", why: "This web ACL cannot be redacted." }
+    }
+    let outline = waf.masked_outline(w.plan, move plan)
+    let reports: Vec<waf.Report> = []
+    for i in 0..w.reports.len() { reports.push(m.report(w.reports[i], outline, "Request ${i + 1}")) }
+    Side { outline, reports }
+}
+
+/// The same answer from masked documents. `old` and `previous` go together.
+fn redact(
+    doc: std.json.Value, old: Option<std.json.Value>, shared: std.json.Value, current: Work, previous: Option<Work>,
+) -> Redacted fails { Fault } {
+    let m = waf.Mask.new()
+    let after = m.document(doc)
+    let resources = m.document(shared)
+    let before = ""
+    let changes: Vec<waf.Change> = []
+    if old is .Some(o) {
+        before = m.document(o)
+        changes = compare(read(before, "redaction")?, read(after, "redaction")?, "redaction")?
+    }
+    let now = redacted(mut m, current, after, resources)?
+    let then: Option<Side> = .None
+    if previous is .Some(w) { then = .Some(redacted(mut m, w, before, resources)?) }
+    Redacted { current: now, previous: then, changes, before, after, shared: if shared.is_null() { "" } else { resources } }
+}
+
+fn compare(old: std.json.Value, new: std.json.Value, source: str) -> Vec<waf.Change> fails { Fault } {
+    waf.diff(old, new) catch {
+        waf.Invalid { at, why } => fail Fault { source: source.clone(), at, why }
+    }
+}
+
+fn answer(ask: Ask) -> Answer fails { Fault } {
+    let doc = read(ask.current, "current")?
+    let shared = if ask.shared.trim().is_empty() { std.json.Value.Null } else { read(ask.shared, "shared")? }
+    let current = work(doc, shared, ask, "current")?
+    let old: Option<std.json.Value> = .None
+    let previous: Option<Work> = .None
+    let changes: Vec<waf.Change> = []
+    if !ask.previous.trim().is_empty() {
+        let was = read(ask.previous, "previous")?
+        previous = .Some(work(was, shared, ask, "previous")?)
+        changes = compare(was, doc, "previous")?
+        old = .Some(was)
+    }
+    let shown: Option<Redacted> = .None
+    if ask.redact { shown = .Some(redact(doc, old, shared, current, previous)?) }
+    let before: Option<Side> = match move previous {
+        .Some(w) => .Some(side(move w))
+        .None => .None
+    }
+    Answer { fault: .None, current: .Some(side(move current)), previous: before, changes, redacted: shown }
+}
+
+fn failed(move fault: Fault) -> Answer {
+    Answer { fault: .Some(fault), current: .None, previous: .None, changes: [], redacted: .None }
+}
+
+pub fn respond(input: str) -> str {
+    let asked = try std.json.decode<Ask>(input)
+    let result = match move asked {
+        .Ok(ask) => answer(ask) catch { Fault { source, at, why } => failed(Fault { source, at, why }) }
+        .Err(e) => failed(Fault { source: "page", at: "", why: e.format() })
+    }
+    std.json.encode(result)
+}
+
+/// Writes the JSON answer into `out` and returns its full length. When that exceeds `out.len()` nothing is
+/// written, and the caller retries with a buffer that large.
+@export("waf_respond")
+pub fn waf_respond(input: [u8], mut out: [u8]) -> u32 {
+    let text = respond(std.text.from_utf8_lossy(input))
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() <= out.len() {
+        for i in 0..bytes.len() { out[i] = bytes[i] }
+    }
+    bytes.len().to_u32()
+}

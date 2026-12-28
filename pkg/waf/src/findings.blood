@@ -1,0 +1,306 @@
+namespace waf
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FindingKind {
+    /// An earlier rule stops every request this rule could match.
+    Unreachable
+    /// No request can satisfy the rule's conditions.
+    NeverMatches
+    /// An Allow that any client can trigger lets requests skip later protections.
+    AllowSkipsRules
+    /// A rule group override that changes nothing.
+    UnusedOverride
+}
+
+/// A likely mistake in the web ACL. Each one is proved from the statements alone; what cannot be proved
+/// is not reported.
+@derive(Eq, Show, std.Json)
+pub struct Finding {
+    pub kind: FindingKind
+    pub rule: u64
+    /// The rules involved besides `rule`: the one that hides it, or those it skips.
+    pub others: Vec<u64>
+    pub detail: str
+}
+
+/// A rule with every statement that must match for it to take effect, in evaluation order.
+priv struct Step { rule: u64, group: Option<u64>, roots: Vec<u64> }
+
+priv fn spots_in(p: Plan) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for id in p.outline.chain {
+        let roots: Vec<u64> = []
+        if p.outline.rules[id].root is .Some(r) { roots.push(r) }
+        out.push(Step { rule: id, group: .None, roots: roots.clone() })
+        if p.outline.rules[id].group is .Some(g) {
+            for m in g.members {
+                let all = roots.clone()
+                if p.outline.rules[m].root is .Some(r) { all.push(r) }
+                out.push(Step { rule: m, group: .Some(id), roots: all })
+            }
+        }
+    }
+    out
+}
+
+/// The sentence for a finding, naming rules as `shown` does.
+priv fn finding_detail(shown: Outline, kind: FindingKind, rule: u64, others: Vec<u64>) -> str {
+    match kind {
+        .NeverMatches => "No request can match this rule's conditions."
+        .Unreachable => {
+            let by = others[0]
+            let word = match shown.rules[by].action { .Some(.Allow) => "allows", .Some(.Monetize) => "asks payment for", _ => "blocks" }
+            "\"${shown.rules[by].path}\" runs first and $word every request this rule could match."
+        }
+        .AllowSkipsRules => {
+            let n = others.len()
+            let rules = if n == 1 { "1 later rule" } else { "$n later rules" }
+            "It allows requests by what the client sends or where it connects from, not by a trusted address. Matching requests skip $rules that could stop them."
+        }
+        .UnusedOverride => {
+            if others.is_empty() { return "It overrides a rule that is not in \"${shown.rules[rule].path}\", so the override does nothing." }
+            "\"${shown.rules[others[0]].name}\" already has that action, so the override for it does nothing."
+        }
+    }
+}
+
+pub fn findings(p: Plan) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let spots = spots_in(p)
+    // Groups already reported, whose rules need no finding of their own.
+    let dead: Vec<u64> = []
+    for i in 0..spots.len() {
+        let s = spots[i]
+        if s.group is .Some(g) { if dead.contains(g) { continue } }
+        if s.roots.any({ r => p.never(r) }) || p.conflicting(s.roots) {
+            dead.push(s.rule)
+            out.push(Finding { kind: .NeverMatches, rule: s.rule, others: [], detail: finding_detail(p.outline, .NeverMatches, s.rule, []) })
+            continue
+        }
+        for j in 0..i {
+            if dead.contains(spots[j].rule) || !p.stops(spots[j], s) || !p.covers(spots[j].roots, s.roots) { continue }
+            dead.push(s.rule)
+            let by = spots[j].rule
+            out.push(Finding {
+                kind: .Unreachable, rule: s.rule, others: [by]
+                detail: finding_detail(p.outline, .Unreachable, s.rule, [by])
+            })
+            break
+        }
+    }
+    for i in 0..spots.len() {
+        let s = spots[i]
+        if dead.contains(s.rule) || !(p.outline.rules[s.rule].action is .Some(.Allow)) { continue }
+        if s.group is .Some(g) { if dead.contains(g) || p.outline.rules[g].count_only { continue } }
+        if s.roots.any({ r => !p.open_to_anyone(r) }) { continue }
+        let skipped: Vec<u64> = []
+        for j in i + 1..spots.len() {
+            let later = spots[j]
+            // Rules of one group are counted through the group, unless this rule sits in it.
+            if later.group is .Some(g) { if s.group != .Some(g) { continue } }
+            if p.can_stop(later.rule) && !dead.contains(later.rule) { skipped.push(later.rule) }
+        }
+        if skipped.is_empty() { continue }
+        let detail = finding_detail(p.outline, .AllowSkipsRules, s.rule, skipped)
+        out.push(Finding {
+            kind: .AllowSkipsRules, rule: s.rule, others: skipped, detail
+        })
+    }
+    out
+}
+
+priv fn Plan.can_stop(p: Plan, id: u64) -> bool {
+    if p.outline.rules[id].group is .Some(g) {
+        return !p.outline.rules[id].count_only && (!g.resolved || g.members.any { m => p.can_stop(m) })
+    }
+    p.outline.rules[id].action is .Some(.Block) | .Some(.Captcha) | .Some(.Challenge) | .Some(.Monetize)
+}
+
+/// Whether a match of `a` always keeps the request from reaching `b`. CAPTCHA and Challenge do not, since a
+/// valid token passes them. A count-only group ends just itself.
+priv fn Plan.stops(p: Plan, a: Step, b: Step) -> bool {
+    if !(p.outline.rules[a.rule].action is .Some(.Allow) | .Some(.Block) | .Some(.Monetize)) { return false }
+    let .Some(g) = a.group else { return true }
+    a.group == b.group || !p.outline.rules[g].count_only
+}
+
+/// Whether every request matching all of `b` also matches all of `a`.
+priv fn Plan.covers(p: Plan, a: Vec<u64>, b: Vec<u64>) -> bool {
+    a.all { x => p.always(x) || b.any { y => p.implies(y, x) } }
+}
+
+priv fn Plan.conflicting(p: Plan, ids: Vec<u64>) -> bool {
+    for i in 0..ids.len() { for j in 0..i { if p.disjoint(ids[i], ids[j]) { return true } } }
+    false
+}
+
+/// Whether the statement can be true for a request from an arbitrary client. Statements the simulator
+/// cannot judge, and labels, count as closed so that they raise no finding.
+priv fn Plan.open_to_anyone(p: Plan, id: u64) -> bool {
+    let kids = p.outline.nodes[id].kids
+    match p.ops[id] {
+        .All => kids.all { k => p.open_to_anyone(k) }
+        .Any => kids.any { k => p.open_to_anyone(k) }
+        .Invert => match p.ops[kids[0]] {
+            .Label { .. } | .Opaque { .. } => false
+            _ => true
+        }
+        .Bytes { .. } | .Regex { .. } | .Size { .. } | .Geo { .. } => true
+        .Address { via, .. } => via is .Some(_)
+        .Asn { via, .. } => via is .Some(_)
+        .Label { .. } | .Opaque { .. } => false
+        .Rate { .. } => kids.all { k => p.open_to_anyone(k) }
+    }
+}
+
+/// Labels and request counts change between two evaluations, so equal text proves nothing about them.
+priv fn Plan.varies(p: Plan, id: u64) -> bool {
+    if p.ops[id] is .Label { .. } | .Rate { .. } { return true }
+    p.outline.nodes[id].kids.any { k => p.varies(k) }
+}
+
+/// True for every request. Paths are taken to start with `/`.
+priv fn Plan.always(p: Plan, id: u64) -> bool {
+    let kids = p.outline.nodes[id].kids
+    match p.ops[id] {
+        .All => kids.all { k => p.always(k) }
+        .Any => kids.any { k => p.always(k) }
+        .Invert => p.never(kids[0])
+        .Bytes { look, how, needle } => {
+            look.field is .UriPath && look.transforms.is_empty() && needle.len() == 1 && needle[0] == '/' && how is .StartsWith | .Contains
+        }
+        .Size { look, cmp, size } => {
+            let least: u64 = if look.field is .UriPath && look.transforms.is_empty() { 1 } else { 0 }
+            look.field is .UriPath | .QueryString | .Method && (cmp is .Ge && size <= least || cmp is .Gt && size < least)
+        }
+        _ => false
+    }
+}
+
+/// True for no request.
+priv fn Plan.never(p: Plan, id: u64) -> bool {
+    let kids = p.outline.nodes[id].kids
+    match p.ops[id] {
+        .All => kids.any { k => p.never(k) } || p.conflicting(kids)
+        .Any => kids.all { k => p.never(k) }
+        .Invert => p.always(kids[0])
+        .Address { ranges, via } => ranges.is_empty() && !matches_invalid(via)
+        .Rate { .. } => kids.any { k => p.never(k) }
+        // Other components may have an oversize or invalid-body rule that matches regardless of size.
+        .Size { look, cmp, size } => look.field is .UriPath | .QueryString | .Method && cmp is .Lt && size == 0
+        _ => false
+    }
+}
+
+priv fn matches_invalid(via: Option<Forwarded>) -> bool {
+    if via is .Some(f) { f.fallback is .Match } else { false }
+}
+
+/// Whether no request satisfies both statements.
+priv fn Plan.disjoint(p: Plan, a: u64, b: u64) -> bool {
+    p.apart(a, b) || p.apart(b, a)
+}
+
+priv fn Plan.apart(p: Plan, a: u64, b: u64) -> bool {
+    let kids = p.outline.nodes[a].kids
+    match p.ops[a] {
+        .All => kids.any { k => p.disjoint(k, b) }
+        .Any => kids.all { k => p.disjoint(k, b) }
+        .Invert => p.implies(b, kids[0])
+        .Bytes { look, how, needle } => {
+            // Only components with exactly one value can contradict themselves.
+            if !(look.field is .UriPath | .QueryString | .Method) || !(how is .Exactly) { return false }
+            match p.ops[b] {
+                .Bytes { look: other, how: way, needle: text } => look.key == other.key && !holds(needle, text, way)
+                _ => false
+            }
+        }
+        .Geo { countries, via } => match p.ops[b] {
+            .Geo { countries: other, via: from } => via is .None && from is .None && !countries.any { c => other.contains(c) }
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Whether every request satisfying `b` satisfies `a`. Each step is sound on its own; `false` means unproved.
+priv fn Plan.implies(p: Plan, b: u64, a: u64) -> bool {
+    if p.always(a) { return true }
+    if p.sources[a] == p.sources[b] && !p.varies(a) { return true }
+    let from = p.outline.nodes[b].kids
+    let to = p.outline.nodes[a].kids
+    let split = match p.ops[b] {
+        .All => from.any { k => p.implies(k, a) }
+        .Any => from.all { k => p.implies(k, a) }
+        .Rate { .. } => from.any { k => p.implies(k, a) }
+        _ => false
+    }
+    if split { return true }
+    match p.ops[a] {
+        .All => to.all { k => p.implies(b, k) }
+        .Any => to.any { k => p.implies(b, k) }
+        .Invert => p.disjoint(b, to[0])
+        _ => leaf_implies(p.ops[b], p.ops[a])
+    }
+}
+
+priv fn same_source(a: Option<Forwarded>, b: Option<Forwarded>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => std.text.eq_ignore_ascii_case(x.header, y.header) && x.fallback == y.fallback && x.spot == y.spot
+        _ => false
+    }
+}
+
+priv fn Cidr.within(inner: Cidr, outer: Cidr) -> bool { inner.bits >= outer.bits && outer.contains(inner.base) }
+
+priv fn leaf_implies(b: Op, a: Op) -> bool {
+    match b {
+        .Address { ranges, via } => match a {
+            .Address { ranges: wide, via: from } => same_source(via, from) && ranges.all { r => wide.any { w => r.within(w) } }
+            _ => false
+        }
+        .Geo { countries, via } => match a {
+            .Geo { countries: wide, via: from } => same_source(via, from) && countries.all { c => wide.contains(c) }
+            _ => false
+        }
+        .Asn { numbers, via } => match a {
+            .Asn { numbers: wide, via: from } => same_source(via, from) && numbers.all { n => wide.contains(n) }
+            _ => false
+        }
+        .Bytes { look, how, needle } => match a {
+            .Bytes { look: other, how: way, needle: text } => look.key == other.key && text_implies(needle, how, text, way)
+            .Regex { look: other, matchers } => {
+                look.key == other.key && how is .Exactly && matchers.any { m => regex.is_match_bytes(m, needle) }
+            }
+            _ => false
+        }
+        .Size { look, cmp, size } => match a {
+            .Size { look: other, cmp: way, size: limit } => look.key == other.key && size_implies(cmp, size, way, limit)
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Whether text known to satisfy (`n`, `how`) must satisfy (`m`, `way`).
+priv fn text_implies(n: [u8], how: Position, m: [u8], way: Position) -> bool {
+    match how {
+        .Exactly => holds(n, m, way)
+        .StartsWith => way is .StartsWith | .Contains && holds(n, m, way)
+        .EndsWith => way is .EndsWith | .Contains && holds(n, m, way)
+        .Contains => way is .Contains && holds(n, m, way)
+        .ContainsWord => way is .Contains && holds(n, m, way) || way is .ContainsWord && std.bytes.eq(n, m)
+    }
+}
+
+priv fn size_implies(cmp: Compare, n: u64, way: Compare, m: u64) -> bool {
+    match cmp {
+        .Eq => compare(n, way, m)
+        .Ge => way is .Ge | .Gt | .Ne && compare(n, if way is .Ne { .Gt } else { way }, m)
+        .Gt => way is .Ge && (m == 0 || m - 1 <= n) || way is .Gt | .Ne && m <= n
+        .Le => way is .Le | .Lt | .Ne && compare(n, if way is .Ne { .Lt } else { way }, m)
+        .Lt => way is .Le && (n == 0 || m >= n - 1) || way is .Lt | .Ne && m >= n
+        .Ne => way is .Ne && n == m
+    }
+}

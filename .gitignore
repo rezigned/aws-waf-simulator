@@ -1,0 +1,5 @@
+dist/
+.blood/
+node_modules/
+apps/web/public/waf.wasm
+.DS_Store

@@ -1,0 +1,231 @@
+namespace waf
+
+pub struct Header { pub name: str, pub value: str }
+
+/// What the simulated geo-IP database says about a range of addresses.
+pub struct IpFact { pub range: Cidr, pub country: str, pub area: str, pub asn: Option<u64> }
+
+@derive(Copy, Eq, Show)
+pub enum Assumed { Match, NoMatch }
+
+/// Forces the outcome of the rule at `rule` (its name, or `Group/Rule` inside a rule group).
+pub struct Assumption { pub rule: str, pub outcome: Assumed }
+
+/// A steady stream of requests like the sample from one client: `requests` every `seconds`.
+@derive(Copy)
+pub struct Pace { pub requests: u64, pub seconds: u64 }
+
+/// How many of them fall in a rate rule's window.
+pub fn Pace.within(p: Pace, window: u64) -> u64 { p.requests * window / p.seconds }
+
+/// A sample request. Nothing here is looked up: a made-up `ip` works, and `facts` says where it is.
+pub struct Request {
+    pub name: str
+    pub method: str
+    pub path: str
+    pub query: str
+    pub fragment: Option<str>
+    pub ip: Ip
+    pub ip_text: str
+    pub facts: Vec<IpFact>
+    pub headers: Vec<Header>
+    pub body: str
+    pub rate: Option<Pace>
+    pub ja3: Option<str>
+    pub ja4: Option<str>
+    pub labels: Vec<str>
+    pub captcha_token: bool
+    pub challenge_token: bool
+    pub assume: Vec<Assumption>
+}
+
+priv fn bad(at: str, why: str) -> Invalid { Invalid { at: at.clone(), why: why.clone() } }
+
+/// A setting the simulator cannot do without, which a template leaves open.
+priv fn left_open(at: str, what: str) -> Invalid { bad(at, "it depends on $what, which the template leaves to the deployment; write the deployed value here") }
+
+/// `v[key]` as text, `None` when absent or null.
+priv fn text_of(v: std.json.Value, key: str, at: str) -> Option<str> fails { Invalid } {
+    let .Some(x) = v.get_view(key) else { return .None }
+    if x.is_null() { return .None }
+    if is_function(x) { fail left_open("$at.$key", waiting_on(x) ?? "") }
+    let .Some(s) = x.as_str() else { fail bad("$at.$key", "expected a string") }
+    .Some(s)
+}
+
+/// `v[key]` as a whole number. AWS examples also quote numbers, so `"100"` is accepted.
+priv fn number_of(v: std.json.Value, key: str, at: str) -> Option<u64> fails { Invalid } {
+    let .Some(x) = v.get_view(key) else { return .None }
+    if x.is_null() { return .None }
+    if is_function(x) { fail left_open("$at.$key", waiting_on(x) ?? "") }
+    if x.as_u64() is .Some(n) { return .Some(n) }
+    if x.as_str_view() is .Some(s) {
+        let n: Option<u64> = try std.num.parse_u64(s)
+        if n is .Some(_) { return n }
+    }
+    fail bad("$at.$key", "expected a whole number")
+}
+
+priv fn flag_of(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return false }
+    x.as_bool() ?? false
+}
+
+pub fn Request.from_json(v: std.json.Value) -> Request fails { Invalid } {
+    if !v.is_object() { fail bad("request", "expected an object") }
+    let at = "request"
+    let ip_text = (text_of(v, "ip", at)? ?? "198.51.100.10").trim()
+    let .Some(ip) = Ip.parse(ip_text) else { fail bad("request.ip", "\"$ip_text\" is not an IPv4 or IPv6 address") }
+    let uri = text_of(v, "uri", at)? ?? "/"
+    let hash = std.text.find(uri, "#") catch { NotFound { .. } => uri.len() }
+    let mark = std.text.find(uri, "?") catch { NotFound { .. } => hash }
+    if mark > hash { mark = hash }
+    let facts: Vec<IpFact> = []
+    let country = text_of(v, "country", at)? ?? ""
+    let asn = number_of(v, "asn", at)?
+    if !country.is_empty() || asn is .Some(_) {
+        let bits: u64 = if ip.v6 { 128 } else { 32 }
+        facts.push(IpFact {
+            range: Cidr { base: ip, bits }
+            country: std.text.ascii_upper_str(country)
+            area: std.text.ascii_upper_str(text_of(v, "region", at)? ?? "")
+            asn
+        })
+    }
+    if v.get_view("ip_facts") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(f) = list.at_view(i) else { fail bad("request.ip_facts", "expected an array") }
+            let here = "request.ip_facts[$i]"
+            let text = text_of(f, "cidr", here)? ?? ""
+            let .Some(range) = Cidr.parse(text) else { fail bad("$here.cidr", "\"$text\" is not an address or CIDR block") }
+            facts.push(IpFact {
+                range
+                country: std.text.ascii_upper_str(text_of(f, "country", here)? ?? "")
+                area: std.text.ascii_upper_str(text_of(f, "region", here)? ?? "")
+                asn: number_of(f, "asn", here)?
+            })
+        }
+    }
+    Request {
+        name: text_of(v, "name", at)? ?? "request"
+        method: text_of(v, "method", at)? ?? "GET"
+        path: uri[0..mark].clone()
+        query: if mark < hash { uri[mark + 1..hash].clone() } else { "" }
+        fragment: if hash < uri.len() { .Some(uri[hash + 1..uri.len()].clone()) } else { .None }
+        ip
+        ip_text
+        facts
+        headers: headers_of(v)?
+        body: text_of(v, "body", at)? ?? ""
+        rate: pace_of(v, at)?
+        ja3: text_of(v, "ja3", at)?
+        ja4: text_of(v, "ja4", at)?
+        labels: strings_of(v, "labels", at)?
+        captcha_token: flag_of(v, "captcha_token")
+        challenge_token: flag_of(v, "challenge_token")
+        assume: assumptions_of(v)?
+    }
+}
+
+/// `rate` requests every `rate_seconds`, which is AWS's default window when absent.
+/// AWS: https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-rate-based-high-level-settings.html
+priv fn pace_of(v: std.json.Value, at: str) -> Option<Pace> fails { Invalid } {
+    let seconds = number_of(v, "rate_seconds", at)? ?? 300
+    if seconds == 0 || seconds > 86400 { fail bad("$at.rate_seconds", "expected 1 to 86400 seconds") }
+    let .Some(requests) = number_of(v, "rate", at)? else { return .None }
+    if requests > 1000000000000 { fail bad("$at.rate", "the request rate is too large") }
+    .Some(Pace { requests, seconds })
+}
+
+priv fn strings_of(v: std.json.Value, key: str, at: str) -> Vec<str> fails { Invalid } {
+    let out: Vec<str> = []
+    let .Some(list) = v.get_view(key) else { return out }
+    if list.is_null() { return out }
+    if !list.is_array() { fail bad("$at.$key", "expected an array of strings") }
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { continue }
+        let .Some(s) = x.as_str() else { fail bad("$at.$key[$i]", "expected a string") }
+        out.push(s)
+    }
+    out
+}
+
+/// Headers as `{"name": "value"}` (an array of values repeats the header) in the order written.
+priv fn headers_of(v: std.json.Value) -> Vec<Header> fails { Invalid } {
+    let out: Vec<Header> = []
+    let .Some(h) = v.get_view("headers") else { return out }
+    match h {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if values[i].is_array() {
+                    for j in 0..values[i].len() {
+                        let .Some(x) = values[i].at_view(j) else { continue }
+                        let .Some(s) = x.as_str() else { fail bad("request.headers", "header values must be strings") }
+                        out.push(Header { name: keys[i].clone(), value: s })
+                    }
+                    continue
+                }
+                let .Some(s) = values[i].as_str() else { fail bad("request.headers", "header values must be strings") }
+                out.push(Header { name: keys[i].clone(), value: s })
+            }
+        }
+        .Null => {}
+        _ => fail bad("request.headers", "expected an object of header names and values")
+    }
+    out
+}
+
+priv fn assumptions_of(v: std.json.Value) -> Vec<Assumption> fails { Invalid } {
+    let out: Vec<Assumption> = []
+    let .Some(a) = v.get_view("assume") else { return out }
+    if a is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let outcome: Assumed = match values[i].as_str() ?? "" {
+                "match" => .Match
+                "no_match" => .NoMatch
+                _ => fail bad("request.assume", "use \"match\" or \"no_match\"")
+            }
+            out.push(Assumption { rule: keys[i].clone(), outcome })
+        }
+    }
+    out
+}
+
+/// The header's value, repeated headers joined with commas.
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for h in r.headers {
+        if !std.text.eq_ignore_ascii_case(h.name, name) { continue }
+        found = match found {
+            .Some(before) => .Some("$before,${h.value}")
+            .None => .Some(h.value.clone())
+        }
+    }
+    found
+}
+
+/// The most specific fact covering `ip`.
+pub fn Request.fact(r: Request, ip: Ip) -> Option<IpFact> {
+    let best: Option<u64> = .None
+    for i in 0..r.facts.len() {
+        if !r.facts[i].range.contains(ip) { continue }
+        if best is .Some(b) { if r.facts[b].range.bits >= r.facts[i].range.bits { continue } }
+        best = .Some(i)
+    }
+    match best {
+        .Some(i) => .Some(r.facts[i].clone())
+        .None => .None
+    }
+}
+
+/// Splits `a=1&b=2` or `a=1; b=2` into undecoded pairs.
+priv fn pairs(text: str, sep: str) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for part in text.split(sep) {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        let eq = std.text.find(p, "=") catch { NotFound { .. } => p.len() }
+        out.push(Header { name: p[0..eq].clone(), value: p[std.num.min(eq + 1, p.len())..p.len()].clone() })
+    }
+    out
+}
