@@ -44,7 +44,7 @@ Rules and conditions are numbered when the web ACL is compiled. The outline, eve
 
 **Redacting keeps what it knows, and replaces the rest.** A setting AWS adds tomorrow is hidden until someone lists it. Results always come from the real web ACL, and only the wording comes from the masked one.
 
-**Nothing leaves the browser.** The page's content security policy lets it connect only to its own site, where it loads the simulator.
+**Nothing you paste leaves the browser.** The page's content security policy lets it connect only to its own site, where it loads the simulator, and to GitHub, which it asks for the star count.
 
 ## Making changes
 

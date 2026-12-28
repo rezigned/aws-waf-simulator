@@ -1,11 +1,23 @@
 import { EyeIcon, EyeOffIcon, MoonIcon, SunIcon } from 'lucide-react'
-import type { ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { Button } from '@/components/ui/button'
 import { Toggle } from '@/components/ui/toggle'
 import { cn } from '@/lib/utils'
 import { toggleDark, useDark } from './theme'
 
 const REPOSITORY = 'https://github.com/rezigned/aws-waf-simulator'
+
+/** The number of stars, or null until GitHub answers. It allows 60 requests an hour per address, so it may not. */
+function useStars() {
+  const [stars, setStars] = useState<number | null>(null)
+  useEffect(() => {
+    fetch('https://api.github.com/repos/rezigned/aws-waf-simulator')
+      .then(r => (r.ok ? r.json() : null))
+      .then(repo => setStars(repo?.stargazers_count ?? null))
+      .catch(() => {})
+  }, [])
+  return stars
+}
 
 /** GitHub's own mark; Lucide has no brand icons. */
 const GitHubMark = () => (
@@ -17,6 +29,7 @@ const GitHubMark = () => (
 /** `children` go before the buttons, or below the name when there is no room. */
 export function Header({ redact, onRedact, children }: { redact: boolean; onRedact: (on: boolean) => void; children?: ReactNode }) {
   const dark = useDark()
+  const stars = useStars()
   const theme = dark ? 'Switch to light theme' : 'Switch to dark theme'
   return (
     <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b px-4 py-2">
@@ -34,7 +47,10 @@ export function Header({ redact, onRedact, children }: { redact: boolean; onReda
           {redact ? <><EyeOffIcon /><span className="max-[26rem]:hidden">Redacted</span></> : <><EyeIcon /><span className="max-[26rem]:hidden">Redact</span></>}
         </Toggle>
         <Button variant="outline" size="sm" asChild>
-          <a href={REPOSITORY} target="_blank" rel="noreferrer" title="Star it on GitHub" aria-label="Star it on GitHub"><GitHubMark /><span className="max-sm:hidden">Star</span></a>
+          <a href={REPOSITORY} target="_blank" rel="noreferrer" title="Star it on GitHub" aria-label="Star it on GitHub">
+            <GitHubMark /><span className="max-sm:hidden">Star</span>
+            {stars !== null && <span className="ml-0.5 flex items-center self-stretch border-l pl-2 max-sm:hidden">{stars.toLocaleString('en')}</span>}
+          </a>
         </Button>
         <Button variant="ghost" size="icon" aria-label={theme} title={theme} onClick={toggleDark}>
           {dark ? <SunIcon /> : <MoonIcon />}

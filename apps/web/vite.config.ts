@@ -2,7 +2,7 @@ import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
 
-// The policy keeps the promise that pasted rules stay in the browser. The dev server needs inline scripts,
+// The policy keeps the promise that pasted rules stay in the browser. GitHub is only asked for the star count. The dev server needs inline scripts,
 // so it applies to builds only.
 const policy = [
   "default-src 'none'",
@@ -10,7 +10,7 @@ const policy = [
   "style-src 'self' 'unsafe-inline'",
   "font-src 'self' data:",
   "img-src 'self' data:",
-  "connect-src 'self'",
+  "connect-src 'self' https://api.github.com",
 ].join('; ')
 
 export default defineConfig({
